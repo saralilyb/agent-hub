@@ -983,6 +983,88 @@ def test_status_page_auth_and_content(tmp_path, monkeypatch):
         assert "todoist_find" in ok.text
 
 
+@pytest.mark.parametrize("url, origin", [
+    ("https://hub.example.ts.net", "https://hub.example.ts.net"),
+    ("https://hub.example.ts.net/", "https://hub.example.ts.net"),
+    ("https://Hub.Example.ts.net:443", "https://hub.example.ts.net"),
+    ("https://hub.example.ts.net:8797", "https://hub.example.ts.net:8797"),
+    ("https://[::1]:8443", "https://[::1]:8443"),
+])
+def test_external_origin(url, origin):
+    assert hub.external_origin(url) == origin
+
+
+@pytest.mark.parametrize("url", [
+    "http://hub.example.ts.net",
+    "https://",
+    "https://hub.example.ts.net/mcp",
+    "https://hub.example.ts.net?x=1",
+    "https://hub.example.ts.net#x",
+    "https://user@hub.example.ts.net",
+    "https://hub.example.ts.net:99999",
+    "hub.example.ts.net",
+])
+def test_external_url_rejects_anything_but_an_origin(url):
+    config = _base_config()
+    config["hub"]["external_url"] = url
+    assert "external_url" in _error(lambda: hub.validate_config(config))
+
+
+def test_external_url_must_be_a_string():
+    config = _base_config()
+    config["hub"]["external_url"] = 443
+    assert "must be a string" in _error(lambda: hub.validate_config(config))
+
+
+def test_host_guard_without_external_url_allows_only_local_names():
+    guard = hub.host_guard(_base_config())
+    assert guard == {
+        "host_origin_protection": True,
+        "allowed_hosts": [],
+        "allowed_origins": [],
+    }
+
+
+@pytest.fixture
+def guarded(tmp_path):
+    """A hub's HTTP app with the Host guard serve() uses."""
+    config = _base_config(tmp_path)
+    config["hub"]["external_url"] = "https://hub.example.ts.net:8797"
+    server = hub.build(config)
+    app = server.http_app(**hub.host_guard(config))
+    with TestClient(app, base_url="http://127.0.0.1:18796") as client:
+        yield client
+
+
+@pytest.mark.parametrize("host", [
+    "127.0.0.1:18796", "127.0.0.1", "localhost:18796", "[::1]:18796",
+    "hub.example.ts.net:8797", "hub.example.ts.net", "HUB.example.ts.net",
+])
+def test_host_guard_admits_local_and_external_names(guarded, host):
+    # 401: past the guard, refused by the status page itself.
+    assert guarded.get("/status", headers={"host": host}).status_code == 401
+
+
+@pytest.mark.parametrize("host", [
+    "evil.example", "evil.example:18796", "hub.example.ts.net.evil.example",
+    "example.ts.net", "192.168.1.20:18796", "",
+])
+@pytest.mark.parametrize("path", ["/status", "/mcp", "/approvals/pending"])
+def test_host_guard_refuses_other_names_on_every_route(guarded, host, path):
+    response = guarded.get(path, headers={"host": host})
+    assert response.status_code == 421
+
+
+@pytest.mark.parametrize("origin, status", [
+    ("https://evil.example", 403),
+    ("https://hub.example.ts.net", 403),
+    ("https://hub.example.ts.net:8797", 401),
+    ("http://127.0.0.1:18796", 401),
+])
+def test_host_guard_checks_browser_origins(guarded, origin, status):
+    response = guarded.get("/status", headers={"origin": origin})
+    assert response.status_code == status
+
 # -- Upstream OAuth corrections ------------------------------------------
 
 _MCP = "https://mcp.example.com/mcp"

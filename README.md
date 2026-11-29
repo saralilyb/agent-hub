@@ -43,6 +43,11 @@ for itself which tools it may use. With the hub:
 - The hub serves plain HTTP. Keep it on loopback, or put TLS in front of
   it (Tailscale Serve, a reverse proxy). It logs a warning when bound to
   anything else.
+- Every request must name the hub in its `Host` header by a loopback
+  address, the address it binds to, or the host of `external_url`;
+  anything else gets 421. This stops DNS rebinding: a web page cannot
+  reach the hub through a name it controls. A browser `Origin` must be the
+  request's own origin or `external_url`'s.
 - Hub tokens are static bearer tokens. Give each one an `expires` date and
   the narrowest tool list that works.
 
@@ -106,7 +111,10 @@ variable is removed from the environment once read.
 the OAuth store and the pid file), `audit_log` (default
 `<state_dir>/audit.jsonl`), `audit_max_bytes` and `audit_backups`
 (rotation, default 10 MB and 5), `oauth_key` (a Fernet key that encrypts
-the OAuth store; required if any upstream uses OAuth), `oauth_dir`.
+the OAuth store; required if any upstream uses OAuth), `oauth_dir`,
+`external_url` (the hub's HTTPS origin as other machines reach it, for
+example through Tailscale Serve: `https://HOST` or `https://HOST:PORT`,
+no path).
 
 **`[hub.status]`**: `user` (default `admin`) and `password` for a
 read-only status page at `/status`: upstream health, agents with their

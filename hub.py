@@ -92,6 +92,7 @@ TOP_KEYS = {"hub", "upstreams", "groups", "agents"}
 HUB_KEYS = {
     "name", "host", "port", "path", "state_dir", "audit_log",
     "audit_max_bytes", "audit_backups", "oauth_key", "oauth_dir", "status",
+    "external_url",
 }
 STATUS_KEYS = {"user", "password"}
 UPSTREAM_KEYS = {"url", "headers", "auth", "callback_port", "scopes"}
@@ -473,7 +474,7 @@ def _validate_shapes(config):
     hub = config.get("hub", {})
     _check_keys("[hub]", hub, HUB_KEYS)
     for key in ("name", "host", "path", "audit_log", "state_dir",
-                "oauth_dir", "oauth_key"):
+                "oauth_dir", "oauth_key", "external_url"):
         if key in hub and not isinstance(hub[key], str):
             raise ValueError(f"[hub] {key} must be a string")
     for key in ("port", "audit_max_bytes", "audit_backups"):
@@ -485,6 +486,8 @@ def _validate_shapes(config):
         raise ValueError("[hub] port must be between 1 and 65535")
     if "path" in hub and not hub["path"].startswith("/"):
         raise ValueError("[hub] path must start with /")
+    if "external_url" in hub:
+        external_origin(hub["external_url"])
     if "status" in hub:
         status = hub["status"]
         _check_keys("[hub.status]", status, STATUS_KEYS)
@@ -543,6 +546,52 @@ def is_loopback(host):
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def external_origin(url):
+    """The origin of [hub] external_url, the hub's name outside this host.
+
+    It must be https://HOST or https://HOST:PORT, with nothing after it.
+    """
+    problem = "[hub] external_url must be https://HOST[:PORT] with no path"
+    parts = urlsplit(url)
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError(problem) from exc
+    if (
+        parts.scheme != "https" or not parts.hostname
+        or parts.username is not None or parts.password is not None
+        or parts.path not in ("", "/") or parts.query or parts.fragment
+    ):
+        raise ValueError(problem)
+    host = parts.hostname
+    if ":" in host:
+        host = f"[{host}]"
+    return f"https://{host}" + (f":{port}" if port not in (None, 443) else "")
+
+
+def host_guard(config):
+    """Host and Origin checks for every route of the HTTP app.
+
+    A request must name the hub by a loopback address, the address it binds
+    to, or the host of [hub] external_url; anything else gets 421
+    Misdirected Request, which defeats DNS rebinding. The port in Host is
+    not compared. A browser's Origin, when sent, must be the request's own
+    origin or external_url's, else 403. This is fastmcp's guard in strict
+    mode.
+    """
+    hosts, origins = [], []
+    url = config["hub"].get("external_url")
+    if url:
+        origin = external_origin(url)
+        hosts.append(urlsplit(origin).hostname)
+        origins.append(origin)
+    return {
+        "host_origin_protection": True,
+        "allowed_hosts": hosts,
+        "allowed_origins": origins,
+    }
 
 
 # -- Audit and health -------------------------------------------------------
@@ -1308,7 +1357,7 @@ def serve(config, config_path):
     try:
         hub.run(
             transport="http", host=h["host"], port=h["port"], path=h["path"],
-            show_banner=False,
+            show_banner=False, **host_guard(config),
         )
     finally:
         try:
