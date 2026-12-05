@@ -5,9 +5,9 @@ MCP servers (the upstreams) and holds their credentials. Each agent gets
 its own hub token and sees only the tools you allow it. Every tool list
 and tool call is written to an audit log, without arguments.
 
-It is one Python file on [FastMCP](https://gofastmcp.com), meant to run on
-the machine where the agents run, or on a host they reach over a private
-network.
+The Python hub runs on [FastMCP](https://gofastmcp.com), on the machine
+where agents run or on a host they reach over a private network. An
+optional approval flow uses the companion iPhone and Apple Watch apps.
 
 ## Why
 
@@ -37,12 +37,13 @@ for itself which tools it may use. With the hub:
 - Tools only. Resources and prompts are switched off.
 - Upstreams must speak Streamable HTTP. Local stdio servers are not
   proxied.
-- Policy is per tool, not per argument, and the hub does not ask a human
-  before a call. Approval prompts belong to the client; the read-only
-  hints above give it something reliable to act on.
-- The hub serves plain HTTP. Keep it on loopback, or put TLS in front of
-  it (Tailscale Serve, a reverse proxy). It logs a warning when bound to
-  anything else.
+- Policy is per tool. The optional approval listener queues Fastmail
+  Trash requests from selected clients for a signed device decision.
+  Other approval prompts are handled by the client using its own
+  policy and the hub's tool annotations.
+- The MCP listener serves plain HTTP. Keep it on loopback, or put TLS in
+  front of it (Tailscale Serve, a reverse proxy). The optional device
+  listener serves HTTPS on a separate port.
 - Every request must name the hub in its `Host` header by a loopback
   address, the address it binds to, or the host of `external_url`;
   anything else gets 421. This stops DNS rebinding: a web page cannot
@@ -237,6 +238,11 @@ a message naming the command to run.
 **Audit log.** One JSON object per line: time, agent, method, tool,
 decision (`allow` or `deny`), error type, and duration. Arguments and
 results are never logged.
+
+**Device approvals.** See [the device protocol](PROTOCOL.md) for the
+optional Fastmail Trash gate, signing and audit behavior. Protect the
+hub's configuration, code and credential store with a separate operating
+system account if agents can run commands on the host.
 
 ## Separate instances
 

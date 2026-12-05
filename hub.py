@@ -81,6 +81,8 @@ from key_value.aio.wrappers.encryption import (  # noqa: E402
 from mcp.types import ToolAnnotations  # noqa: E402
 from starlette.responses import HTMLResponse, Response  # noqa: E402
 
+import mail_approvals  # noqa: E402
+
 DENIED = "tool not available"
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 QUERY_VALUE_RE = re.compile(r"([?&][^=&\s'\"<>]+?=)[^&\s'\"<>)\]]+")
@@ -88,7 +90,7 @@ BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{16,}")
 MIN_TOKEN_LENGTH = 32
 EXPIRY_WARNING_DAYS = 14
 
-TOP_KEYS = {"hub", "upstreams", "groups", "agents"}
+TOP_KEYS = {"hub", "upstreams", "groups", "agents", "approvals"}
 HUB_KEYS = {
     "name", "host", "port", "path", "state_dir", "audit_log",
     "audit_max_bytes", "audit_backups", "oauth_key", "oauth_dir", "status",
@@ -240,6 +242,11 @@ def resolve_paths(config, base):
         _resolve_path(hub.get("audit_log", state / "audit.jsonl"), base))
     hub["oauth_dir"] = str(
         _resolve_path(hub.get("oauth_dir", state / "oauth"), base))
+    approvals = config.get("approvals")
+    if isinstance(approvals, dict):
+        for key in ("device_dir", "key_reader"):
+            if isinstance(approvals.get(key), str) and approvals[key]:
+                approvals[key] = str(_resolve_path(approvals[key], base))
     return config
 
 
@@ -537,6 +544,35 @@ def validate_config(config):
     _validate_upstreams(config)
     _validate_groups(config)
     _validate_agents(config)
+    if "approvals" in config:
+        approval = config["approvals"]
+        _check_keys("[approvals]", approval,
+                    {"host", "port", "device_dir", "key_reader", "agents"})
+        for key in ("host", "device_dir"):
+            if not isinstance(approval.get(key), str) or not approval[key]:
+                raise ValueError(f"[approvals] needs {key}")
+        try:
+            host = ipaddress.ip_address(approval["host"])
+        except ValueError:
+            raise ValueError("[approvals] host must be an IP address") from None
+        if host.is_unspecified:
+            raise ValueError("[approvals] must bind a specific interface")
+        port = approval.get("port")
+        if (type(port) is not int or not 0 < port < 65536
+                or port == config["hub"].get("port", 18797)):
+            raise ValueError("[approvals] needs a separate TCP port")
+        reader = approval.get("key_reader", "op")
+        if not isinstance(reader, str) or not reader:
+            raise ValueError("[approvals] key_reader must be a path")
+        agents = approval.get("agents")
+        _check_string_list("[approvals]", "agents", agents)
+        if not agents or len(agents) != len(set(agents)):
+            raise ValueError("[approvals] needs distinct agents")
+        for agent in agents:
+            spec = config["agents"].get(agent)
+            allowed = agent_allow(config, spec) if spec is not None else ()
+            if mail_approvals.TRASH_TOOL not in allowed:
+                raise ValueError(f"agent {agent!r} needs Fastmail Trash")
 
 
 def is_loopback(host):
@@ -735,7 +771,10 @@ class Policy(Middleware):
     with access = "read" contains it.
     """
 
-    def __init__(self, allow_map, reads, audit, health):
+    def __init__(self, allow_map, reads, audit, health, approvals=None,
+                 tokens=None):
+        self.approvals = approvals
+        self.tokens = tokens
         self.allow = {n: set(tools) for n, tools in allow_map.items()}
         self.reads = set(reads)
         self.audit = audit
@@ -751,6 +790,13 @@ class Policy(Middleware):
 
     def allowed(self, agent, tool):
         return agent is not None and tool in self.allow.get(agent, set())
+
+    def approval_allowed(self, agent, tool):
+        if self.tokens is not None:
+            expires = self.tokens.expires.get(agent)
+            if expires is not None and self.tokens.clock() >= expires:
+                return False
+        return self.allowed(agent, tool)
 
     def annotate(self, tool):
         """Replace the upstream's safety hints with the hub's own.
@@ -797,6 +843,21 @@ class Policy(Middleware):
                 agent=agent, method="tools/call", tool=tool, decision="deny",
             )
             raise ToolError(DENIED)
+        if self.approvals and self.approvals.requires(agent, tool):
+            arguments = context.message.arguments or {}
+            try:
+                review = await self.approvals.review(arguments)
+                # Policy may have been reloaded during the Fastmail read.
+                if not self.approval_allowed(agent, tool):
+                    raise ToolError(DENIED)
+            except ToolError:
+                self.audit.write(agent=agent, tool=tool, method="tools/call",
+                                 decision="deny", error="ApprovalReviewFailed")
+                raise
+            identifier = self.approvals.request(
+                self.audit, agent, tool, arguments, review=review,
+            )
+            raise ToolError(f"Approval pending: {identifier}. Do not retry.")
         start = time.monotonic()
         error = None
         try:
@@ -1199,7 +1260,7 @@ def _allowed_agents_by_upstream(upstreams, allow_map):
     return result
 
 
-def build(config, *, config_path=None):
+def build(config, *, config_path=None, approvals=None):
     REDACTOR.install()
     resolve_paths(config, Path.cwd())
     validate_config(config)
@@ -1216,7 +1277,8 @@ def build(config, *, config_path=None):
         s.get("auth") == "oauth" for s in config["upstreams"].values())
     store = token_store(config) if needs_store else None
     tokens = HubTokens(agents, audit)
-    policy = Policy(allow_map, read_tools(config), audit, health)
+    policy = Policy(allow_map, read_tools(config), audit, health, approvals,
+                    tokens)
     shared_clients: list[SharedClient] = []
     gates: dict[str, UpstreamGate] = {}
 
@@ -1226,6 +1288,8 @@ def build(config, *, config_path=None):
         try:
             new_cfg = load_config(config_path)
             validate_config(new_cfg)
+            if new_cfg.get("approvals") != config.get("approvals"):
+                raise ValueError("changing approvals requires a hub restart")
         except (OSError, tomllib.TOMLDecodeError, ValueError) as exc:
             log.error("policy reload failed (keeping current policy): %s", exc)
             audit.write(
@@ -1241,6 +1305,10 @@ def build(config, *, config_path=None):
                 )
         new_agents = new_cfg.get("agents", {})
         new_allow = {a: agent_allow(new_cfg, s) for a, s in new_agents.items()}
+        if policy.approvals is not None:
+            for identifier, pending in policy.approvals.pending.items():
+                policy.approvals.record(audit, identifier, pending, "cancelled")
+            policy.approvals.pending.clear()
         tokens.update(new_agents)
         policy.update(new_allow, read_tools(new_cfg))
         by_up = _allowed_agents_by_upstream(gates, new_allow)
@@ -1291,6 +1359,9 @@ def build(config, *, config_path=None):
         gates[name] = gate
         proxy.add_middleware(gate)
         hub.mount(proxy, namespace=name)
+        if name == "fastmail" and "approvals" in config:
+            policy.approvals = mail_approvals.MailApprovals(
+                config["approvals"]["agents"], proxy)
     hub.add_middleware(policy)
     status_route(hub, config, audit, health)
     hub.reload_policy = reload_policy
@@ -1355,10 +1426,14 @@ def serve(config, config_path):
         )
     pid_file, pid_fd = _claim_pid_file(config)
     try:
-        hub.run(
-            transport="http", host=h["host"], port=h["port"], path=h["path"],
-            show_banner=False, **host_guard(config),
-        )
+        options = dict(host=h["host"], port=h["port"], path=h["path"],
+                       show_banner=False, **host_guard(config))
+        if "approvals" in config:
+            policy = next(m for m in hub.middleware if isinstance(m, Policy))
+            asyncio.run(mail_approvals.serve(
+                hub, options, config["approvals"], policy))
+        else:
+            hub.run(transport="http", **options)
     finally:
         try:
             pid_file.unlink()
