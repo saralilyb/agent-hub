@@ -949,6 +949,22 @@ def _write_config(path, audit_path, agents_block):
     )
 
 
+@pytest.mark.parametrize("name", ["my agent", "agent/name", "café", ""])
+def test_reject_agent_name_outside_control_token(tmp_path, name):
+    cfg_path = tmp_path / "hub.toml"
+    _write_config(cfg_path, tmp_path / "audit.jsonl",
+                  f'[agents."{name}"]\ntoken_sha256 = "{_sha("test")}"')
+    with pytest.raises(ValueError, match="agent .* name must use only ASCII"):
+        hub.validate_config(hub.load_config(cfg_path))
+
+
+def test_agent_name_can_start_with_hyphen(tmp_path):
+    cfg_path = tmp_path / "hub.toml"
+    _write_config(cfg_path, tmp_path / "audit.jsonl",
+                  f'[agents."-leading"]\ntoken_sha256 = "{_sha("test")}"')
+    hub.validate_config(hub.load_config(cfg_path))
+
+
 def test_live_policy_reload(tmp_path, monkeypatch):
     monkeypatch.setenv("TEST_STATUS_PW", "pw-for-tests")
     cfg_path = tmp_path / "hub.toml"

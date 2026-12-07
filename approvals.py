@@ -178,7 +178,7 @@ class ApprovalQueue:
             raise ValueError("request unavailable")
         call = json.loads(pending.call)
         del self.pending[identifier]
-        if action == "deny" or not allowed(call["agent"], call["tool"]):
+        if action == "deny":
             now = self.clock()
             self.denied_until = {
                 agent: until for agent, until in self.denied_until.items()
@@ -187,6 +187,10 @@ class ApprovalQueue:
             self.denied_until[pending.agent] = now + self.deny_cooldown
             self.record(audit, identifier, pending, "denied", device=device)
             return "denied"
+        if not allowed(call["agent"], call["tool"]):
+            self.record(audit, identifier, pending, "unauthorized",
+                        device=device)
+            return "unauthorized"
         self.record(audit, identifier, pending, "approved", device=device)
         # Log the claim before performing I/O. A lost response is ambiguous.
         self.record(audit, identifier, pending, "dispatching")

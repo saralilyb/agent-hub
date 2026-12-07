@@ -94,7 +94,12 @@ from approvals import (  # noqa: E402
     DispatchAborted,
     check_argument_size,
 )
-from pilot_devices import DEVICE_ROLES, control_token, device_command  # noqa: E402
+from pilot_devices import (  # noqa: E402
+    CONTROL_TOKEN,
+    DEVICE_ROLES,
+    control_token,
+    device_command,
+)
 
 DENIED = "tool not available"
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -232,7 +237,7 @@ def _resolve_path(value, base):
     return path if path.is_absolute() else Path(base) / path
 
 
-def resolve_paths(config, base):
+def resolve_paths(config, base, *, control_only=False):
     """Fill [hub] defaults and make its paths absolute.
 
     Relative paths are relative to BASE, the config file's directory. The
@@ -242,20 +247,23 @@ def resolve_paths(config, base):
     hub = config.setdefault("hub", {})
     if not isinstance(hub, dict):
         raise ValueError("[hub] must be a table")
-    for key in ("state_dir", "audit_log", "oauth_dir"):
-        if key in hub and not isinstance(hub[key], str):
-            raise ValueError(f"[hub] {key} must be a string")
-    hub.setdefault("name", "agent-hub")
-    hub.setdefault("host", "127.0.0.1")
-    hub.setdefault("port", 18797)
-    hub.setdefault("path", "/mcp")
+    if "state_dir" in hub and not isinstance(hub["state_dir"], str):
+        raise ValueError("[hub] state_dir must be a string")
     state = hub.get("state_dir")
     state = _resolve_path(state, base) if state else default_state_dir()
     hub["state_dir"] = str(state)
-    hub["audit_log"] = str(
-        _resolve_path(hub.get("audit_log", state / "audit.jsonl"), base))
-    hub["oauth_dir"] = str(
-        _resolve_path(hub.get("oauth_dir", state / "oauth"), base))
+    if not control_only:
+        for key in ("audit_log", "oauth_dir"):
+            if key in hub and not isinstance(hub[key], str):
+                raise ValueError(f"[hub] {key} must be a string")
+        hub.setdefault("name", "agent-hub")
+        hub.setdefault("host", "127.0.0.1")
+        hub.setdefault("port", 18797)
+        hub.setdefault("path", "/mcp")
+        hub["audit_log"] = str(
+            _resolve_path(hub.get("audit_log", state / "audit.jsonl"), base))
+        hub["oauth_dir"] = str(
+            _resolve_path(hub.get("oauth_dir", state / "oauth"), base))
     approvals = config.get("approvals")
     if isinstance(approvals, dict) and isinstance(
             directory := approvals.get("device_dir"), str) and directory:
@@ -263,11 +271,12 @@ def resolve_paths(config, base):
     return config
 
 
-def load_config(path):
+def load_config(path, *, control_only=False):
     path = Path(path).expanduser()
     with path.open("rb") as f:
         config = tomllib.load(f)
-    return resolve_paths(config, path.resolve().parent)
+    return resolve_paths(config, path.resolve().parent,
+                         control_only=control_only)
 
 
 _SECRETS: dict[str, str] = {}
@@ -442,6 +451,9 @@ def _validate_agents(config):
     seen_hashes: dict[str, str] = {}
     for agent, spec in agents.items():
         owner = f"agent {agent!r}"
+        if not CONTROL_TOKEN.fullmatch(agent):
+            raise ValueError(f"{owner} name must use only ASCII letters, "
+                             "digits, dots, underscores, or hyphens")
         _check_keys(owner, spec, AGENT_KEYS)
         hashes = token_hashes(spec)
         if not hashes:
@@ -891,6 +903,10 @@ class Policy(Middleware):
     def update(self, allow_map, reads, *, agents=None, groups=None):
         self.allow = {n: set(tools) for n, tools in allow_map.items()}
         self.reads = set(reads)
+        self.read_only_agents = {
+            agent for agent, spec in (agents or {}).items()
+            if spec.get("read_only", False)
+        }
         self.disabled_agents = {
             agent for agent, spec in (agents or {}).items()
             if spec.get("disabled", False)
@@ -1024,6 +1040,8 @@ class Policy(Middleware):
         tools = self.group_tools[group]
         if sorted(tools) != call["review"].get("tools"):
             raise DispatchAborted("Access request tools have changed")
+        if agent in self.read_only_agents and not (tools <= self.reads):
+            raise DispatchAborted("Read-only agent cannot activate write grant")
         duration = fields["duration_minutes"]
         now = self.clock()
         self._active_grants(now)
@@ -1494,8 +1512,8 @@ def approval_timeline(events):
                 and isinstance(identifier, str) and identifier):
             by_request.setdefault(identifier, []).append(event)
     timeline = []
-    terminal = {"denied", "expired", "cancelled", "aborted", "succeeded",
-                "unknown"}
+    terminal = {"denied", "unauthorized", "expired", "cancelled", "aborted",
+                "succeeded", "unknown"}
     states = terminal | {"pending", "approved", "dispatching"}
     for identifier, request_events in by_request.items():
         entry = dict.fromkeys(("agent", "tool", "call_sha256", "created_ts",
@@ -1525,7 +1543,7 @@ def approval_timeline(events):
             if state == "pending" and created is None and stamp is not None:
                 created = stamp
                 entry["created_ts"] = event["ts"]
-            if state in ("approved", "denied"):
+            if state in ("approved", "denied", "unauthorized"):
                 device = event.get("device")
                 if device in DEVICE_ROLES:
                     entry["device"] = device
@@ -1737,6 +1755,13 @@ def build(config, *, config_path=None, approvals=None):
         new_allow = {a: agent_allow(new_cfg, s) for a, s in new_agents.items()}
         if policy.approvals is not None:
             policy.approvals.cancel(audit)
+        for grant in policy.active_grants():
+            audit.write(method="grant", decision="revoked",
+                        agent=grant["agent"], grant_id=grant["grant_id"],
+                        group=grant["group"], device=grant["device"],
+                        reason="reload")
+        for agent in sorted(policy.cutoff_agents):
+            audit.write(method="agent", decision="cutoff_cleared", agent=agent)
         tokens.update(new_agents)
         policy.update(new_allow, read_tools(new_cfg), agents=new_agents,
                       groups=new_cfg["groups"])
@@ -2089,16 +2114,17 @@ def _parser():
         prog="hub.py",
         description="One MCP endpoint for several agents.",
     )
-    sub = parser.add_subparsers(dest="command", required=True)
 
     def with_config(p):
         p.add_argument(
-            "--config", type=Path, default=None,
+            "--config", type=Path, default=argparse.SUPPRESS,
             help="config file (default: $AGENT_HUB_CONFIG or "
             "~/.config/agent-hub/hub.toml)",
         )
         return p
 
+    with_config(parser)
+    sub = parser.add_subparsers(dest="command", required=True)
     with_config(sub.add_parser("serve", help="run the hub"))
     with_config(sub.add_parser("check", help="validate the config"))
     with_config(sub.add_parser("reload", help="reload agents and groups"))
@@ -2150,22 +2176,29 @@ def main(argv=None):
                 "use https and --allow-remote")
         bridge(args.url, bridge_token(args))
         return 0
-    path = args.config or default_config_path()
+    path = getattr(args, "config", None) or default_config_path()
+    control_only = args.command in ("devices", "grants", "agents")
     try:
-        config = load_config(path)
+        config = load_config(path, control_only=control_only)
     except (OSError, tomllib.TOMLDecodeError, ValueError) as exc:
         sys.exit(f"agent-hub: cannot read {path}: {exc}")
     if args.command == "check":
         return check(config)
     if args.command == "reload":
         return reload_running(config)
-    if args.command in ("devices", "grants", "agents"):
+    if control_only:
         try:
-            validate_config(config)
-            settings = config.get("approvals")
-            if settings is None and args.command == "devices":
+            directory = None
+            if "approvals" in config:
+                settings = config["approvals"]
+                if not isinstance(settings, dict):
+                    raise ValueError("[approvals] must be a table")
+                device_dir = settings.get("device_dir")
+                if not isinstance(device_dir, str) or not device_dir:
+                    raise ValueError("[approvals] needs device_dir")
+                directory = Path(device_dir)
+            elif args.command == "devices":
                 raise ValueError("[approvals] is not configured")
-            directory = Path(settings["device_dir"]) if settings else None
             pid_file = _pid_file(config)
 
             def running():

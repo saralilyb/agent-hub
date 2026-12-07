@@ -21,9 +21,9 @@ from test_e2e import ROOT, _client, _free_port, _sha, _text, _wait_port
 from test_hub import _base_config, hub
 from test_pilot_devices import encoded, sign
 
-from approvals import REQUEST_ACCESS_TOOL, canonical_json
+from approvals import REQUEST_ACCESS_TOOL, DispatchAborted, canonical_json
 from mail_approvals import SEND_TOOL
-from pilot_devices import DeviceRegistry, device_app
+from pilot_devices import DeviceRegistry, device_app, device_control
 
 GROUP = "fastmail-no-calendar"
 REASON = "private context for the approval"
@@ -215,6 +215,109 @@ def test_signed_cooldown_rate_limit_and_wall_clock_expiry(config, watch):
             await request(REASON)
 
     asyncio.run(run())
+
+
+def test_signed_approval_after_grant_expiry(config, watch, monkeypatch):
+    config["hub"]["status"] = {"password": "env:JIT_EXPIRY_STATUS_PW"}
+    monkeypatch.setenv("JIT_EXPIRY_STATUS_PW", "test-only")
+    server = hub.build(config)
+    policy = policy_for(server)
+    policy.agent = lambda: "a1"
+    queue = policy.approvals
+    now = 1000
+    policy.clock = queue.clock = lambda: now
+    app = device_app(DeviceRegistry(config["approvals"]["device_dir"]),
+                     queue, policy)
+
+    async def review(_arguments):
+        return None
+
+    async def dispatch(*_args, **_kwargs):
+        pytest.fail("the expired grant must not dispatch a write")
+
+    queue.review = review
+    queue.dispatch = dispatch
+    tool = TOOLS[0]
+    access = call_context(REQUEST_ACCESS_TOOL, {
+        "group": GROUP, "reason": REASON, "duration_minutes": 5,
+    })
+
+    async def run():
+        nonlocal now
+        async with (
+            httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app),
+                               base_url="http://localhost") as device,
+            httpx2.AsyncClient(transport=httpx2.ASGITransport(
+                app=server.http_app()), base_url="http://localhost",
+                auth=("admin", "test-only")) as status,
+        ):
+            with pytest.raises(ToolError, match="Approval pending"):
+                await policy.on_call_tool(access, unexpected_dispatch)
+            grant, = (await post(device, "pending", watch[0]))["pending"]
+            assert await post(device, "approve", watch[1], grant) == {
+                "outcome": "succeeded"}
+            with pytest.raises(ToolError, match="Approval pending"):
+                await policy.on_call_tool(call_context(tool, {"ids": ["m1"]}),
+                                          unexpected_dispatch)
+            item, = (await post(device, "pending", watch[0]))["pending"]
+
+            now += 301
+            assert await post(device, "approve", watch[1], item) == {
+                "outcome": "unauthorized"}
+            assert item["id"] not in queue.pending
+            assert "a1" not in queue.denied_until
+            events = [e for e in policy.audit.read_tail()
+                      if e["method"] == "approval"
+                      and e.get("request_id") == item["id"]]
+            assert [e["decision"] for e in events] == [
+                "pending", "unauthorized",
+            ]
+            assert events[-1]["device"] == "watch"
+
+            response = await status.get("/status/timeline.json")
+            assert response.status_code == 200
+            row, = [r for r in response.json()["timeline"]
+                    if r["request_id"] == item["id"]]
+            assert row["state"] == "unauthorized"
+            assert row["device"] == "watch"
+            assert row["decision_ms"] == row["total_ms"] >= 0
+            assert row["dispatch_ms"] is None
+            page = await status.get("/status")
+            assert page.status_code == 200
+            assert "<td>unauthorized</td><td>watch</td>" in page.text
+
+            with pytest.raises(ToolError, match="Approval pending"):
+                await policy.on_call_tool(access, unexpected_dispatch)
+            fresh, = (await post(device, "pending", watch[0]))["pending"]
+            assert fresh["id"] != grant["id"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("on_update", [False, True])
+def test_read_only_grant_activation_rejects_writes(config, on_update):
+    # Model inconsistent policy state to exercise the activation backstop.
+    agents = config["agents"]
+    groups = config["groups"]
+    allow = {"a1": set()}
+    reads = hub.read_tools(config)
+    agents["a1"]["read_only"] = not on_update
+    policy = hub.Policy(allow, reads, hub.Audit(config["hub"]["audit_log"]),
+                        health=None, approvals=object(), agents=agents,
+                        groups=groups)
+    if on_update:
+        agents["a1"]["read_only"] = True
+        policy.update(allow, reads, agents=agents, groups=groups)
+
+    arguments, review = policy.prepare_access_request("a1", {
+        "group": GROUP, "reason": REASON,
+    })
+    with pytest.raises(DispatchAborted, match="cannot activate write grant"):
+        policy.activate_grant("test-grant", {
+            "agent": "a1", "arguments": arguments, "review": review,
+        }, "watch")
+    assert policy.active_grants() == []
+    assert policy.audit.read_tail() == []
 
 
 def test_grant_dispatch_rechecks_signed_tool_snapshot(config, watch):
@@ -464,11 +567,18 @@ agents = ["elevated", "disabled"]
                                                "elevated")
             assert json.loads(results) == [revoke_all]
 
-            await approve(await request_grant())
+            reload_grant = await approve(await request_grant())
             pending = await request_grant(duration_minutes=60)
+            assert await asyncio.to_thread(ctl, "agents", "cutoff",
+                                           "observer") == "Cut off observer.\n"
+            before_reload = await timeline()
+            assert before_reload["cutoff_agents"] == ["observer"]
+            active, = before_reload["active_grants"]
+            assert active["grant_id"] == reload_grant
             await asyncio.to_thread(ctl, "reload")
             payload = await timeline()
             assert payload["active_grants"] == payload["pending"] == []
+            assert payload["cutoff_agents"] == []
             await post(device, "approve", watch[1], pending, status=403)
             assert [t.name for t in await agent.list_tools()] == [meta.name]
 
@@ -495,6 +605,16 @@ agents = ["elevated", "disabled"]
                        and e["decision"] == decision
                        and e.get("grant_id") == grant_id
                        and e.get("grant_group") == GROUP for e in events)
+        reloaded, = [e for e in events if e.get("grant_id") == reload_grant
+                     and e["decision"] == "revoked"]
+        assert {k: v for k, v in reloaded.items() if k != "ts"} == {
+            "method": "grant", "decision": "revoked", "agent": "elevated",
+            "grant_id": reload_grant, "group": GROUP, "device": "watch",
+            "reason": "reload",
+        }
+        lifted, = [e for e in events if e["decision"] == "cutoff_cleared"
+                   and e["agent"] == "observer"]
+        assert lifted["method"] == "agent"
         assert any(e["method"] == "grant" and e["decision"] == "revoked"
                    and e["grant_id"] == cutoff_grant for e in events)
         assert any(e["method"] == "agent" and e["decision"] == "cutoff"
@@ -519,6 +639,55 @@ agents = ["elevated", "disabled"]
                 process.terminate()
             process.wait(timeout=10)
     assert ctl("grants", "list") == "[]\n"
+
+
+def test_emergency_cli_works_with_invalid_policy(config, capsys):
+    policy = policy_for(hub.build(config))
+    arguments, review = policy.prepare_access_request("a1", {
+        "group": GROUP, "reason": REASON,
+    })
+    policy.activate_grant("test-grant", {
+        "agent": "a1", "arguments": arguments, "review": review,
+    }, "watch")
+
+    async def run(directory):
+        cfg_path = directory / "hub.toml"
+        cfg_path.write_text("""
+[hub]
+state_dir = "state"
+[approvals]
+device_dir = "."
+[upstreams.mail]
+url = "https://example.test/mcp"
+[groups.broken]
+groups = ["missing"]
+[agents.a1]
+token_sha256 = "incomplete"
+""")
+        assert hub.main(["check", "--config", str(cfg_path)]) == 1
+        assert "unknown group 'missing'" in capsys.readouterr().err
+        cli = ["--config", str(cfg_path)]
+        async with device_control(DeviceRegistry(directory), policy):
+            assert await asyncio.to_thread(hub.main, [
+                *cli, "grants", "revoke", "a1", "test-grant",
+            ]) == 0
+            assert json.loads(capsys.readouterr().out) == ["test-grant"]
+            assert policy.active_grants() == []
+
+            assert await asyncio.to_thread(hub.main, [
+                *cli, "agents", "cutoff", "a1",
+            ]) == 0
+            assert capsys.readouterr().out == "Cut off a1.\n"
+            assert policy.cutoff_agents == {"a1"}
+
+            assert await asyncio.to_thread(hub.main, [
+                *cli, "devices", "list",
+            ]) == 0
+            assert capsys.readouterr().out == "No enrolled devices.\n"
+
+    # Keep the Unix socket path below Darwin's limit.
+    with tempfile.TemporaryDirectory(prefix="hub-cli-", dir="/tmp") as path:
+        asyncio.run(run(Path(path)))
 
 
 def test_live_control_reports_missing_socket(tmp_path):
