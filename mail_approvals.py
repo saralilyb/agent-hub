@@ -10,9 +10,15 @@ from fastmcp import Client
 from fastmcp.exceptions import ToolError
 from mcp.types import TextContent
 
-from apns import PilotPush
+from apns import DEFAULT_KEY_READER, PilotPush
 from approvals import ApprovalQueue
-from pilot_devices import DeviceRegistry, device_app
+from pilot_devices import (
+    DeviceHostGuard,
+    DeviceRegistry,
+    device_app,
+    device_control,
+    registry_lock,
+)
 
 TRASH_TOOL = "fastmail_delete_email"
 
@@ -30,13 +36,9 @@ def result_object(result):
 
 
 class MailApprovals(ApprovalQueue):
-    def __init__(self, agents, upstream):
+    def __init__(self, upstream):
         super().__init__({TRASH_TOOL}, None, self.trash)
-        self.agents = frozenset(agents)
         self.upstream = upstream
-
-    def requires(self, agent, tool):
-        return agent in self.agents and tool in self.gated
 
     async def review(self, arguments):
         ids = arguments.get("ids")
@@ -78,20 +80,33 @@ class MailApprovals(ApprovalQueue):
 
 async def serve(hub, hub_options, settings, policy):
     directory = Path(settings["device_dir"])
-    if directory.stat().st_mode & 0o077:
-        raise ValueError("The approvals device directory must be private.")
-    registry = DeviceRegistry(directory)
+    with registry_lock(directory):
+        registry = DeviceRegistry(directory)
+        async with device_control(registry):
+            await serve_with_registry(hub, hub_options, settings, policy,
+                                      registry)
+
+
+async def serve_with_registry(hub, hub_options, settings, policy, registry):
+    directory = registry.directory
     queue = policy.approvals
     push = PilotPush(directory, registry, policy.audit, queue,
-                     key_reader=settings.get("key_reader", "op"),
+                     key_reader=settings.get("key_reader", DEFAULT_KEY_READER),
                      alert_body="Review the pending Fastmail Trash request.")
     queue.on_pending = push.notify
+    app = device_app(registry, queue, policy)
+    app.add_middleware(DeviceHostGuard, host=settings["host"],
+                       external_url=settings.get("external_url"),
+                       audit=policy.audit)
+    ssl_options = {}
+    if settings.get("tls", True):
+        ssl_options = {"ssl_certfile": directory / "cert.pem",
+                       "ssl_keyfile": directory / "tls.key"}
     config = uvicorn.Config(
-        device_app(registry, queue, policy), host=settings["host"],
-        port=settings["port"], ssl_certfile=directory / "cert.pem",
-        ssl_keyfile=directory / "tls.key", access_log=False,
+        app, host=settings["host"], port=settings["port"],
+        access_log=False, **ssl_options,
     )
-    # Load TLS and reserve the port before exposing the MCP service.
+    # Load listener settings and reserve the port before starting MCP.
     config.load()
     with config.bind_socket() as listener:
         server = uvicorn.Server(config)

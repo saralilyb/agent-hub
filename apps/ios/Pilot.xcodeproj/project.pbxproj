@@ -13,7 +13,9 @@
 		5608F7B70B969D8B7B1CDDBD /* Mail Pilot Watch.app in Embed Watch Content */ = {isa = PBXBuildFile; fileRef = B247407A8EA888A3853FBF3E /* Mail Pilot Watch.app */; };
 		9D66C9BF16CAEB98484D4D06 /* DeviceKeys.swift in Sources */ = {isa = PBXBuildFile; fileRef = C77A90BE4359125F96F540EE /* DeviceKeys.swift */; };
 		A063027D006551A65BE6C994 /* Connection.swift in Sources */ = {isa = PBXBuildFile; fileRef = D92F4B86F65E29987F965E3B /* Connection.swift */; };
+		B2C3D4E5F60718293A4B5C6D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B5C /* Assets.xcassets */; };
 		B56BE8ED01A5FDE6F86D1BCF /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C35A18EE743419D30983CAA3 /* Foundation.framework */; };
+		C3D4E5F60718293A4B5C6D7E /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B5C /* Assets.xcassets */; };
 		E125CDC0854B914482C946DA /* DeviceKeys.swift in Sources */ = {isa = PBXBuildFile; fileRef = C77A90BE4359125F96F540EE /* DeviceKeys.swift */; };
 		F3CCB2D588E4AC47E551CB7D /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 50B641DCF88719861BFD761D /* Foundation.framework */; };
 /* End PBXBuildFile section */
@@ -47,6 +49,7 @@
 		3BC7827362075D7B69D5D9FB /* Mail Pilot.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Mail Pilot.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		3F000EAF20C9F979B2942A16 /* PilotApp.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = PilotApp.swift; sourceTree = "<group>"; };
 		50B641DCF88719861BFD761D /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS26.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
+		A1B2C3D4E5F60718293A4B5C /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		B247407A8EA888A3853FBF3E /* Mail Pilot Watch.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Mail Pilot Watch.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		C35A18EE743419D30983CAA3 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/WatchOS.platform/Developer/SDKs/WatchOS26.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
 		C77A90BE4359125F96F540EE /* DeviceKeys.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = DeviceKeys.swift; sourceTree = "<group>"; };
@@ -96,6 +99,7 @@
 				101A4BCDCD17ADD90C596111 /* Products */,
 				47B5AF01378712684F394AFD /* Frameworks */,
 				DF420ABDE9DCFBB0FC5A69B4 /* Sources */,
+				A1B2C3D4E5F60718293A4B5C /* Assets.xcassets */,
 				14A27FF54252F12A6CAE69C8 /* Signing.xcconfig */,
 			);
 			sourceTree = "<group>";
@@ -202,6 +206,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				B2C3D4E5F60718293A4B5C6D /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -209,6 +214,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				C3D4E5F60718293A4B5C6D7E /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -306,11 +312,11 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = 14A27FF54252F12A6CAE69C8 /* Signing.xcconfig */;
 			buildSettings = {
-				ASSETCATALOG_COMPILER_APPICON_NAME = "";
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 7;
+				CURRENT_PROJECT_VERSION = 9;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "Agent Hub Pilot";
 				INFOPLIST_FILE = "Phone-Info.plist";
@@ -335,11 +341,11 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = 14A27FF54252F12A6CAE69C8 /* Signing.xcconfig */;
 			buildSettings = {
-				ASSETCATALOG_COMPILER_APPICON_NAME = "";
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 7;
+				CURRENT_PROJECT_VERSION = 9;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "Agent Hub Pilot";
 				INFOPLIST_FILE = "Phone-Info.plist";
@@ -365,10 +371,10 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = 14A27FF54252F12A6CAE69C8 /* Signing.xcconfig */;
 			buildSettings = {
-				ASSETCATALOG_COMPILER_APPICON_NAME = "";
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 7;
+				CURRENT_PROJECT_VERSION = 9;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "Agent Hub Pilot";
 				INFOPLIST_FILE = "Phone-Info.plist";
@@ -452,10 +458,10 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = 14A27FF54252F12A6CAE69C8 /* Signing.xcconfig */;
 			buildSettings = {
-				ASSETCATALOG_COMPILER_APPICON_NAME = "";
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 7;
+				CURRENT_PROJECT_VERSION = 9;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "Agent Hub Pilot";
 				INFOPLIST_FILE = "Phone-Info.plist";

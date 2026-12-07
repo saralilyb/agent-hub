@@ -11,13 +11,16 @@ from pathlib import Path
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 
+DEFAULT_KEY_READER = "/usr/local/bin/op"
+
 
 def b64url(value):
     return base64.urlsafe_b64encode(value).rstrip(b"=")
 
 
 class PilotPush:
-    def __init__(self, directory, registry, audit, queue, *, key_reader="op",
+    def __init__(self, directory, registry, audit, queue, *,
+                 key_reader=DEFAULT_KEY_READER,
                  alert_body="Review the pending dummy-mail action."):
         self.config_path = Path(directory) / "apns.json"
         self.registry = registry
@@ -109,6 +112,9 @@ class PilotPush:
             if not re.fullmatch(r"[a-zA-Z0-9.-]+", topic):
                 raise ValueError("invalid APNs topic")
             jwt = await self.credentials(config)
+            if self.registry.devices.get("phone", {}).get("push") is not target:
+                outcome = "device_token_changed"
+                return
             ttl = int(pending.deadline - self.queue.clock())
             if ttl < 1 or self.queue.pending.get(identifier) is not pending:
                 outcome = "no_longer_pending"
@@ -130,7 +136,8 @@ class PilotPush:
                 details["reason"] = reason
             invalid = reason == "BadDeviceToken" or (
                 code == 410 and body.get("timestamp", 0) >= target["updated"])
-            if invalid and self.registry.devices["phone"].get("push") == target:
+            phone = self.registry.devices.get("phone", {})
+            if invalid and phone.get("push") is target:
                 self.registry.set_push(None)
         except (OSError, ValueError, KeyError, TypeError,
                 subprocess.SubprocessError):

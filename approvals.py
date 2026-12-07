@@ -5,6 +5,7 @@ import hashlib
 import json
 import secrets
 import time
+from collections import deque
 from dataclasses import dataclass
 
 from cryptography.hazmat.primitives import hashes
@@ -29,17 +30,26 @@ class Pending:
     call: bytes
     digest: str
     deadline: float
+    agent: str
 
 
 class ApprovalQueue:
     """All transitions execute on the serving event loop."""
 
-    def __init__(self, gated, public_key, dispatch, *, clock=time.monotonic):
+    def __init__(self, gated, public_key, dispatch, *, clock=time.time,
+                 max_pending=16, max_pending_per_agent=4,
+                 requests_per_agent_per_hour=30, deny_cooldown=300):
         self.gated = frozenset(gated)
         self.public_key = public_key
         self.dispatch = dispatch
         self.clock = clock
+        self.max_pending = max_pending
+        self.max_pending_per_agent = max_pending_per_agent
+        self.requests_per_agent_per_hour = requests_per_agent_per_hour
+        self.deny_cooldown = deny_cooldown
         self.pending = {}
+        self.recent_requests = {}
+        self.denied_until = {}
         self.running = set()
         self.on_pending = None
 
@@ -49,12 +59,17 @@ class ApprovalQueue:
     async def review(self, arguments):
         return None
 
-    def expire(self, audit):
-        now = self.clock()
+    def expire(self, audit, *, now=None):
+        if now is None:
+            now = self.clock()
         for identifier, pending in list(self.pending.items()):
             if pending.deadline <= now:
                 self.pending.pop(identifier)
                 self.record(audit, identifier, pending, "expired")
+
+    def check_cooldown(self, agent, now):
+        if now < self.denied_until.get(agent, now):
+            raise ToolError("Approval requests are in denial cooldown")
 
     @staticmethod
     def record(audit, identifier, pending, decision, **extra):
@@ -64,7 +79,9 @@ class ApprovalQueue:
                     call_sha256=pending.digest, decision=decision, **extra)
 
     def request(self, audit, agent, tool, arguments, *, review=None):
-        self.expire(audit)
+        now = self.clock()
+        self.expire(audit, now=now)
+        self.check_cooldown(agent, now)
         fields = {"agent": agent, "tool": tool, "arguments": arguments or {}}
         if review is not None:
             fields["review"] = review
@@ -79,11 +96,23 @@ class ApprovalQueue:
         for identifier, pending in self.pending.items():
             if pending.call == call:
                 return identifier
-        if len(self.pending) >= 16:
+        if len(self.pending) >= self.max_pending:
             raise ToolError("approval queue full")
+        if sum(p.agent == agent for p in self.pending.values()
+               ) >= self.max_pending_per_agent:
+            raise ToolError("approval queue full for this agent")
+        for owner, requests in list(self.recent_requests.items()):
+            while requests and requests[0] <= now - 3600:
+                requests.popleft()
+            if not requests:
+                del self.recent_requests[owner]
+        requests = self.recent_requests.setdefault(agent, deque())
+        if len(requests) >= self.requests_per_agent_per_hour:
+            raise ToolError("Approval requests are over the hourly limit")
         identifier = secrets.token_hex(16)
-        pending = Pending(call, digest, self.clock() + 900)
+        pending = Pending(call, digest, now + 900, agent)
         self.pending[identifier] = pending
+        requests.append(now)
         self.record(audit, identifier, pending, "pending")
         if self.on_pending is not None:
             self.on_pending(identifier, pending)
@@ -111,6 +140,12 @@ class ApprovalQueue:
         call = json.loads(pending.call)
         del self.pending[identifier]
         if action == "deny" or not allowed(call["agent"], call["tool"]):
+            now = self.clock()
+            self.denied_until = {
+                agent: until for agent, until in self.denied_until.items()
+                if now < until
+            }
+            self.denied_until[pending.agent] = now + self.deny_cooldown
             self.record(audit, identifier, pending, "denied", device=device)
             return "denied"
         self.record(audit, identifier, pending, "approved", device=device)
@@ -123,12 +158,12 @@ class ApprovalQueue:
 
     async def _execute(self, audit, identifier, pending):
         call = json.loads(pending.call)
-        start = self.clock()
+        start = time.monotonic()
         try:
             await self.dispatch(call["tool"], call["arguments"])
             outcome = "succeeded"
         except Exception:
             outcome = "unknown"
         self.record(audit, identifier, pending, outcome,
-                    ms=round((self.clock() - start) * 1000))
+                    ms=round((time.monotonic() - start) * 1000))
         return outcome

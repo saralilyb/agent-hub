@@ -26,16 +26,20 @@ enum DeviceKeys {
         return result
     }
 
+    private static func query(_ purpose: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "mail-pilot.device-key.v1",
+            kSecAttrAccount as String: purpose
+        ]
+    }
+
     static func key(_ purpose: String, create: Bool = false) throws -> SecureEnclave.P256.Signing.PrivateKey {
         let context = LAContext()
         #if os(iOS)
         context.localizedReason = "Authorize the reviewed pilot action"
         #endif
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "mail-pilot.device-key.v1",
-            kSecAttrAccount as String: purpose
-        ]
+        let query = query(purpose)
         var lookup = query
         lookup[kSecReturnData as String] = true
         var item: CFTypeRef?
@@ -64,6 +68,12 @@ enum DeviceKeys {
     }
 
     static func enrollment(code: String) throws -> [String: String] {
+        for purpose in ["read", "approve"] {
+            let status = SecItemDelete(query(purpose) as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else {
+                throw PilotError("Could not remove the old device key (\(status)).")
+            }
+        }
         let reader = try key("read", create: true)
         let approver = try key("approve", create: true)
         let r = reader.publicKey.derRepresentation.base64EncodedString()
@@ -72,6 +82,17 @@ enum DeviceKeys {
         return ["role": role, "code": code, "read": r, "approve": a,
                 "readSig": try reader.signature(for: payload).derRepresentation.base64EncodedString(),
                 "approveSig": try approver.signature(for: payload).derRepresentation.base64EncodedString()]
+    }
+
+    static func fingerprint(_ spki: Data) -> String {
+        let bytes = Array(SHA256.hash(data: spki).prefix(8))
+        return stride(from: 0, to: bytes.count, by: 2).map {
+            String(format: "%02x%02x", bytes[$0], bytes[$0 + 1])
+        }.joined(separator: "-")
+    }
+
+    static func fingerprint(for purpose: String) throws -> String {
+        fingerprint(try key(purpose).publicKey.derRepresentation)
     }
 
     static func signed(_ operation: String, request: MailRequest? = nil, pushToken: String? = nil) throws -> [String: String] {
@@ -105,7 +126,10 @@ struct MailRequest: Decodable, Identifiable, Hashable {
             throw PilotError("The call failed its integrity check.")
         }
         return raw.unicodeScalars.map { scalar -> String in
-            if scalar.properties.isDefaultIgnorableCodePoint || scalar.properties.generalCategory == .control {
+            let category = scalar.properties.generalCategory
+            if scalar.properties.isDefaultIgnorableCodePoint || category == .control
+                || category == .lineSeparator || category == .paragraphSeparator
+                || (category == .spaceSeparator && scalar != " ") {
                 return String(format: "\\u{%X}", scalar.value)
             }
             return String(scalar)

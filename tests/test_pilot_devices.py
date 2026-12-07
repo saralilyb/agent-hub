@@ -2,20 +2,30 @@
 
 import base64
 import hashlib
+import json
 import secrets
 import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from starlette.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import pilot_devices  # noqa: E402
 from approvals import ApprovalQueue, signed_fields  # noqa: E402
 from hub import Audit  # noqa: E402
-from pilot_devices import DeviceRegistry, device_app, save_private  # noqa: E402
+from pilot_devices import (  # noqa: E402
+    DeviceHostGuard,
+    DeviceRegistry,
+    device_app,
+    key_fingerprint,
+    save_private,
+)
 
 
 def encoded(key):
@@ -27,6 +37,24 @@ def encoded(key):
 def sign(key, op, *fields):
     return base64.b64encode(key.sign(signed_fields(op, *fields),
                                      ec.ECDSA(hashes.SHA256()))).decode()
+
+
+def test_device_guard_checks_ipv6_external_origins_exactly(tmp_path):
+    app = device_app(DeviceRegistry(tmp_path), None, None)
+    app.add_middleware(DeviceHostGuard, host="127.0.0.1",
+                       external_url="https://[2001:db8::a]:8443")
+    with TestClient(app) as client:
+        host = "[2001:db8::a]:8443"
+        response = client.post("/approvals/enroll", json={}, headers={
+            "host": host, "origin": "https://" + host,
+        })
+        assert response.json() == {"error": "request rejected"}
+        response = client.post("/approvals/enroll", json={}, headers={
+            "host": host, "origin": "https://a:8443",
+        })
+        assert response.status_code == 403
+        assert response.text == "Forbidden Origin"
+        assert client.post("/approvals/enroll").status_code == 421
 
 
 def test_device_lifecycle(tmp_path):
@@ -87,7 +115,7 @@ def test_device_lifecycle(tmp_path):
             data["signature"] = sign(key, op, *fields)
             return data
 
-        for action in ("deny", "approve"):
+        for action in ("approve", "deny"):
             args = {"to": "pilot@example.test", "body": action}
             identifier = queue.request(audit, "codex", "mail_send", args)
             read = signed_body("pending", keys["watch"][0])
@@ -110,13 +138,11 @@ def test_device_lifecycle(tmp_path):
                                    "body": "approve"})]
     assert [(e["decision"], e["device"]) for e in audit.tail(16)
             if e["decision"] in ("approved", "denied")] == [
-                ("approved", "watch"), ("denied", "watch"),
+                ("denied", "watch"), ("approved", "watch"),
             ]
 
 
 def test_invitation_pins_a_tls_server_certificate(tmp_path):
-    import json
-
     from cryptography import x509
     from cryptography.x509.oid import ExtendedKeyUsageOID
     from pilot_pair import invitation
@@ -130,3 +156,107 @@ def test_invitation_pins_a_tls_server_certificate(tmp_path):
     assert json.loads(path.read_text())["pin"] == pin
     invitation(tmp_path, "127.0.0.1", path)
     assert json.loads(path.read_text())["pin"] == pin
+
+
+def test_enrollment_lockout_persists_and_new_tickets_work(tmp_path):
+    audit = Audit(tmp_path / "audit.jsonl")
+    policy = SimpleNamespace(audit=audit)
+    reader, approver = (ec.generate_private_key(ec.SECP256R1())
+                        for _ in range(2))
+    read, approve = map(encoded, (reader, approver))
+
+    def ticket(code):
+        save_private(tmp_path / "phone.ticket", {
+            "hash": hashlib.sha256(code.encode()).hexdigest(),
+            "expires": time.time() + 300,
+        })
+        fields = ("phone", code, read, approve)
+        return dict(role="phone", code=code, read=read, approve=approve,
+                    readSig=sign(reader, "enroll", *fields),
+                    approveSig=sign(approver, "enroll", *fields))
+
+    original_code = secrets.token_hex(24)
+    data = ticket(original_code)
+    url = "/approvals/enroll"
+    with TestClient(device_app(DeviceRegistry(tmp_path), None, policy)) as c:
+        for _ in range(4):
+            response = c.post(url, json={**data, "code": "wrong"})
+            assert response.status_code == 403
+    with TestClient(device_app(DeviceRegistry(tmp_path), None, policy)) as c:
+        invalid = {**data, "approveSig": data["readSig"]}
+        assert c.post(url, json=invalid).status_code == 403
+        assert c.post(url, json=data).status_code == 403
+        assert audit.tail(1)[0]["reason"] == "pairing_locked"
+        replacement_code = secrets.token_hex(24)
+        assert c.post(url, json=ticket(replacement_code)).status_code == 200
+    assert (tmp_path / "phone.attempts").exists() is False
+    assert (tmp_path / "phone.ticket").exists() is False
+    log = (tmp_path / "audit.jsonl").read_text()
+    assert original_code not in log and replacement_code not in log
+    assert data["readSig"] not in log and "wrong" not in log
+
+
+@pytest.mark.parametrize(("payload", "status", "reason"), [
+    (b"{", 403, "invalid_json"),
+    (b"x" * 8193, 413, "body_too_large"),
+])
+def test_device_rejects_and_audits_invalid_bodies(
+        tmp_path, payload, status, reason):
+    audit = Audit(tmp_path / "audit.jsonl")
+    policy = SimpleNamespace(audit=audit)
+    with TestClient(device_app(DeviceRegistry(tmp_path), None, policy)) as c:
+        response = c.post("/approvals/pending", content=payload)
+    assert response.status_code == status
+    assert {k: v for k, v in audit.tail(1)[0].items() if k != "ts"} == {
+        "method": "device/pending", "decision": "deny", "reason": reason,
+    }
+
+
+def test_device_rejects_decoder_recursion(tmp_path, monkeypatch):
+    def too_deep(_):
+        raise RecursionError("decoder nesting limit")
+
+    audit = Audit(tmp_path / "audit.jsonl")
+    policy = SimpleNamespace(audit=audit)
+    decoder = SimpleNamespace(loads=too_deep,
+                              JSONDecodeError=json.JSONDecodeError)
+    monkeypatch.setattr(pilot_devices, "json", decoder)
+    with TestClient(device_app(DeviceRegistry(tmp_path), None, policy)) as c:
+        response = c.post("/approvals/pending", content=b"[[[]]]")
+        assert response.status_code == 403
+    assert audit.tail(1)[0]["reason"] == "nested_json"
+
+
+def test_device_rejects_unsupported_algorithm(tmp_path, monkeypatch):
+    audit = Audit(tmp_path / "audit.jsonl")
+    policy = SimpleNamespace(audit=audit)
+    registry = DeviceRegistry(tmp_path)
+    registry.devices["watch"] = {"read": "untrusted"}
+
+    def unsupported(*_):
+        raise UnsupportedAlgorithm("sensitive diagnostic")
+
+    monkeypatch.setattr(pilot_devices, "verify", unsupported)
+    body = dict(role="watch", time=str(int(time.time())), nonce="a" * 32,
+                signature="untrusted")
+    with TestClient(device_app(registry, None, policy)) as c:
+        assert c.post("/approvals/pending", json=body).status_code == 403
+    assert audit.tail(1)[0]["reason"] == "unsupported_key_algorithm"
+    assert "sensitive diagnostic" not in (tmp_path / "audit.jsonl").read_text()
+
+
+def test_revoke_phone_prevents_stale_token_update(tmp_path):
+    registry = DeviceRegistry(tmp_path)
+    registry.devices["phone"] = {"read": "old", "approve": "old"}
+    assert registry.set_push("ab" * 32)
+    registry.nonces["phone", "nonce"] = time.time()
+    registry.revoke("phone")
+    assert not registry.set_push(None)
+    assert not registry.set_push("cd" * 32)
+    assert registry.nonces == registry.devices == {}
+    assert DeviceRegistry(tmp_path).devices == {}
+
+
+def test_spki_fingerprint():
+    key = ec.derive_private_key(1, ec.SECP256R1())
+    assert key_fingerprint(encoded(key)) == "5cd2-52fb-0ce8-9324"

@@ -14,9 +14,11 @@ final class Requests: ObservableObject {
     @Published var status = ""
     @Published var busy = false
     @Published var paired = UserDefaults.standard.bool(forKey: "enrolled")
+    @Published var keyFingerprints: [String: String] = [:]
     let link = Connection.shared
     private var nextRead = 0
     private var lastAppliedRead = 0
+    private var pendingReview: (id: String, digest: String, firstRead: Int)?
 
     func perform(_ operation: () async throws -> Void) async {
         guard !busy else { return }
@@ -57,18 +59,21 @@ final class Requests: ObservableObject {
     }
     #endif
     func enroll() async throws {
-        // A lost enrollment response can be recovered by proving key ownership.
-        do { try await link.enroll() } catch {
-            let original = error
-            do { try await refresh() } catch { throw original }
-        }
+        try await link.enroll()
         paired = true
         UserDefaults.standard.set(true, forKey: "enrolled")
+        loadKeyFingerprints()
         #if os(iOS)
         await registerForPush()
         #endif
         try await refresh()
         status = "Enrolled on the approval server."
+    }
+
+    func loadKeyFingerprints() {
+        for purpose in ["read", "approve"] {
+            keyFingerprints[purpose] = try? DeviceKeys.fingerprint(for: purpose)
+        }
     }
     func refresh() async throws {
         #if os(watchOS)
@@ -76,12 +81,19 @@ final class Requests: ObservableObject {
             try await loadPending()
             recordReadStatus("Fetched " + String(items.count) + " pending requests.")
         } catch {
-            recordReadStatus(error.localizedDescription)
+            if !Task.isCancelled { recordReadStatus(error.localizedDescription) }
             throw error
         }
         #else
         try await loadPending()
         #endif
+    }
+
+    func refreshAutomatically() async {
+        let appliedRead = lastAppliedRead
+        do { try await refresh() } catch {
+            if !Task.isCancelled, lastAppliedRead == appliedRead { status = error.localizedDescription }
+        }
     }
 
     #if os(watchOS)
@@ -94,15 +106,23 @@ final class Requests: ObservableObject {
 
     private func loadPending() async throws {
         struct Listing: Decodable { let pending: [MailRequest] }
+        try Task.checkCancellation()
         nextRead += 1
         let read = nextRead
         let data = try await link.post("pending", DeviceKeys.signed("pending"))
+        try Task.checkCancellation()
         let pending = try JSONDecoder().decode(Listing.self, from: data).pending
         for item in pending { _ = try item.verifiedText() }
         guard read > lastAppliedRead else { return }
         lastAppliedRead = read
         items = pending
         if let selected, !items.contains(selected) { self.selected = nil }
+        openPendingReview()
+        // Require a listing requested since the tap before reporting the item gone.
+        if let review = pendingReview, read >= review.firstRead {
+            pendingReview = nil
+            status = "This request is no longer pending."
+        }
     }
     func decide(_ action: String, _ item: MailRequest) async throws {
         _ = try item.verifiedText()
@@ -134,9 +154,27 @@ final class Requests: ObservableObject {
         }
         status = "Notifications scheduled. Lock the iPhone now."
     }
+    private func openPendingReview() {
+        guard let review = pendingReview,
+              let item = items.first(where: { $0.id == review.id && $0.digest == review.digest }) else { return }
+        pendingReview = nil
+        status = ""
+        selected = item
+    }
+
     func openNotification(id: String, digest: String, deny: Bool) async {
-        // A notification can arrive during the launch refresh. Handle the tap
-        // even when the list controls are busy. The hub validates every decision.
+        if !deny {
+            let firstRead = nextRead + 1
+            pendingReview = (id, digest, firstRead)
+            openPendingReview()
+            guard pendingReview != nil else { return }
+            do { try await refresh() } catch {
+                if !Task.isCancelled, pendingReview?.firstRead == firstRead { status = error.localizedDescription }
+            }
+            return
+        }
+
+        pendingReview = nil
         do {
             if !items.contains(where: { $0.id == id && $0.digest == digest }) {
                 try await refresh()
@@ -144,7 +182,7 @@ final class Requests: ObservableObject {
             guard let item = items.first(where: { $0.id == id && $0.digest == digest }) else {
                 throw PilotError("This request is no longer pending.")
             }
-            if deny { try await decide("deny", item) } else { selected = item }
+            try await decide("deny", item)
         } catch { status = error.localizedDescription }
     }
 }
@@ -163,7 +201,7 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate, @unchecke
             Task { @MainActor in
                 let model = Requests.shared
                 guard model.paired else { return }
-                do { try await model.refresh() } catch { model.status = error.localizedDescription }
+                await model.refreshAutomatically()
             }
         }
         return [.banner, .list, .sound]
@@ -219,6 +257,15 @@ struct PilotApp: App {
                         }
                         Button("Refresh") { Task { await model.perform { try await model.refresh() } } }
                         Button("Stage wrist test") { Task { await model.perform { try await model.stage() } } }
+                        Section("Device key fingerprints") {
+                            ForEach(["read", "approve"], id: \.self) { purpose in
+                                VStack(alignment: .leading) {
+                                    Text(purpose == "read" ? "Read" : "Approve")
+                                    Text(model.keyFingerprints[purpose] ?? "Unavailable")
+                                        .font(.system(.footnote, design: .monospaced))
+                                }
+                            }
+                        }
                     } else {
                         Button("Enroll this device") { Task { await model.perform { try await model.enroll() } } }
                     }
@@ -227,7 +274,8 @@ struct PilotApp: App {
                 .task(id: scenePhase) {
                     guard scenePhase == .active else { return }
                     if model.paired {
-                        do { try await model.refresh() } catch { model.status = error.localizedDescription }
+                        model.loadKeyFingerprints()
+                        await model.refreshAutomatically()
                     }
                     #if os(iOS)
                     if model.paired { await model.registerForPush() }

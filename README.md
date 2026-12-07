@@ -43,7 +43,8 @@ for itself which tools it may use. With the hub:
   policy and the hub's tool annotations.
 - The MCP listener serves plain HTTP. Keep it on loopback, or put TLS in
   front of it (Tailscale Serve, a reverse proxy). The optional device
-  listener serves HTTPS on a separate port.
+  listener uses a separate port and serves HTTPS by default. It can serve
+  HTTP on loopback behind a TLS-terminating proxy.
 - Every request must name the hub in its `Host` header by a loopback
   address, the address it binds to, or the host of `external_url`;
   anything else gets 421. This stops DNS rebinding: a web page cannot
@@ -239,10 +240,37 @@ a message naming the command to run.
 decision (`allow` or `deny`), error type, and duration. Arguments and
 results are never logged.
 
-**Device approvals.** See [the device protocol](PROTOCOL.md) for the
-optional Fastmail Trash gate, signing and audit behavior. Protect the
+**Device approvals.** To use a TLS-terminating proxy such as Tailscale Serve,
+bind `[approvals].host` to a loopback IP, set `tls = false`, and set
+`external_url` to the proxy's HTTPS origin. Route `/approvals/` to the device
+listener and use the HTTPS origin as `endpoint` in each device's `pair.json`.
+Omit `pin` to use Apple system TLS trust. See [the device protocol](PROTOCOL.md)
+for the proxy command, enrollment, signing and audit behavior. Protect the
 hub's configuration, code and credential store with a separate operating
 system account if agents can run commands on the host.
+
+**Signed deploys (role account).** When the hub runs under a dedicated OS role
+account, keep `allowed_signers` root-owned and list only your hardware-backed
+signing keys (never a no-touch key reachable by agents on the hub host). To
+promote a reviewed commit when your signing key lives on another workstation:
+
+```sh
+# On the workstation holding your hardware signing key:
+git fetch <hub-host>:<path-to-repo> approvals
+git checkout -B approvals-sign FETCH_HEAD
+git diff HEAD~1                  # review every line before signing
+git commit --amend -S --no-edit  # sign with your hardware key
+git push <hub-host>:<path-to-repo> HEAD:refs/heads/approvals-signed
+git rev-parse HEAD               # copy the 40-char signed commit SHA
+
+# On the hub host (as root, using the root-owned deployer):
+sudo /path/to/runtime/deploy-signed <40-char-sha> <path-to-repo>
+sudo launchctl kickstart -k system/<service-label>
+```
+
+Use the root-owned control wrapper (`hubctl`) for day-to-day role operations
+with a clean `PATH`: `sudo /path/to/runtime/hubctl reload`,
+`hubctl devices list`, or `hubctl devices revoke phone|watch`.
 
 ## Separate instances
 

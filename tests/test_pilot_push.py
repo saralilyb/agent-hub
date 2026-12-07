@@ -27,7 +27,8 @@ def test_new_request_only_and_invalid_token(tmp_path, monkeypatch):
     config = {"topic": "org.example.pilot", "signing_key_ref": "op://v/i/f",
               "team_id": "A" * 10, "key_id": "B" * 10}
     (tmp_path / "apns.json").write_text(json.dumps(config))
-    push = PilotPush(tmp_path, registry, audit, queue)
+    reader = str(tmp_path / "key-reader")
+    push = PilotPush(tmp_path, registry, audit, queue, key_reader=reader)
     queue.on_pending = push.notify
     key = ec.generate_private_key(ec.SECP256R1())
     pem = key.private_bytes(serialization.Encoding.PEM,
@@ -36,7 +37,7 @@ def test_new_request_only_and_invalid_token(tmp_path, monkeypatch):
     calls = []
 
     def invoke(argv, **kw):
-        if argv[0] == "op":
+        if argv[0] == reader:
             calls.append("sign")
             return SimpleNamespace(stdout=pem)
         assert "ab" * 32 not in str(argv)
@@ -78,3 +79,38 @@ def test_new_request_only_and_invalid_token(tmp_path, monkeypatch):
     decisions = [e["decision"] for e in events if e["method"] == "apns"]
     assert decisions == ["accepted", "rejected"]
     assert "abababab" not in (tmp_path / "audit.jsonl").read_text()
+
+
+def test_revocation_during_push_does_not_restore_phone(tmp_path):
+    audit = Audit(tmp_path / "audit.jsonl")
+    registry = DeviceRegistry(tmp_path)
+    registry.devices["phone"] = {}
+    registry.set_push("ab" * 32)
+    queue = ApprovalQueue({"mail_send"}, None, None)
+    (tmp_path / "apns.json").write_text(json.dumps({"topic": "org.example"}))
+    push = PilotPush(tmp_path, registry, audit, queue)
+
+    async def exercise():
+        in_flight = asyncio.Event()
+        finish = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        async def credentials(_):
+            return "jwt"
+
+        def post(*_):
+            loop.call_soon_threadsafe(in_flight.set)
+            asyncio.run_coroutine_threadsafe(finish.wait(), loop).result(5)
+            return 400, {"reason": "BadDeviceToken"}
+
+        push.credentials = credentials
+        push.post = post
+        queue.on_pending = push.notify
+        queue.request(audit, "a", "mail_send", {})
+        await asyncio.wait_for(in_flight.wait(), timeout=5)
+        registry.revoke("phone")
+        finish.set()
+        await asyncio.gather(*push.tasks)
+
+    asyncio.run(exercise())
+    assert registry.devices == DeviceRegistry(tmp_path).devices == {}

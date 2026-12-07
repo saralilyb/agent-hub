@@ -5,7 +5,7 @@ import WatchConnectivity
 
 struct Invitation: Decodable {
     let endpoint: URL
-    let pin: String
+    let pin: String?
     let phone: String?
     let watch: String?
     static func load() throws -> Self {
@@ -15,12 +15,16 @@ struct Invitation: Decodable {
     }
 }
 
-// An operator-provided invitation pins the exact certificate and origin.
-final class PinnedSession: NSObject, URLSessionDelegate, URLSessionTaskDelegate, @unchecked Sendable {
+// The invitation sets the exact origin and can pin its certificate.
+final class ApprovalSession: NSObject, URLSessionDelegate, URLSessionTaskDelegate, @unchecked Sendable {
     let endpoint: URL
-    let pin: String
+    let pin: String?
     private let lock = NSLock()
-    private var trustStatus = "No server certificate challenge received."
+    private var trustStatus: String?
+    private var requestUnsent = false
+    var canRetry: Bool {
+        lock.withLock { requestUnsent && trustStatus == nil }
+    }
     private func report(_ message: String) {
         lock.withLock { trustStatus = message }
     }
@@ -34,12 +38,15 @@ final class PinnedSession: NSObject, URLSessionDelegate, URLSessionTaskDelegate,
             }
             cause = e.userInfo[NSUnderlyingErrorKey] as? NSError
         }
-        let trust = lock.withLock { trustStatus }
+        let trust = lock.withLock { trustStatus ?? "No server certificate challenge received." }
         return PilotError("Connection to the approval server failed. \(trust) \(codes.joined(separator: ", ")).")
     }
     init(_ invitation: Invitation) throws {
         guard invitation.endpoint.scheme == "https", invitation.endpoint.host != nil else {
             throw PilotError("Invalid pairing origin.")
+        }
+        guard invitation.pin != "" else {
+            throw PilotError("The pairing certificate pin is empty.")
         }
         endpoint = invitation.endpoint
         pin = invitation.pin
@@ -49,34 +56,54 @@ final class PinnedSession: NSObject, URLSessionDelegate, URLSessionTaskDelegate,
         guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
               challenge.protectionSpace.host == endpoint.host,
               challenge.protectionSpace.port == (endpoint.port ?? 443),
-              let trust = challenge.protectionSpace.serverTrust,
-              let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
-              let leaf = chain.first else {
+              let trust = challenge.protectionSpace.serverTrust else {
             report("Unexpected server, port, or certificate challenge.")
             completionHandler(.cancelAuthenticationChallenge, nil)
             return
         }
-        let fingerprint = SHA256.hash(data: SecCertificateCopyData(leaf) as Data).map { String(format: "%02x", $0) }.joined()
-        guard fingerprint == pin else {
-            report("Certificate does not match the enrollment invitation.")
-            completionHandler(.cancelAuthenticationChallenge, nil)
-            return
-        }
         var trustError: CFError?
-        guard
-              SecTrustSetAnchorCertificates(trust, [leaf] as CFArray) == errSecSuccess,
-              SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess,
-              SecTrustEvaluateWithError(trust, &trustError) else {
-            report("Pinned certificate failed Apple trust evaluation (\(trustError.map { CFErrorGetCode($0) } ?? 0)).")
-            completionHandler(.cancelAuthenticationChallenge, nil)
-            return
+        if let pin {
+            guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
+                  let leaf = chain.first else {
+                report("The server did not provide a leaf certificate.")
+                completionHandler(.cancelAuthenticationChallenge, nil)
+                return
+            }
+            let fingerprint = SHA256.hash(data: SecCertificateCopyData(leaf) as Data).map { String(format: "%02x", $0) }.joined()
+            guard fingerprint == pin else {
+                report("Certificate does not match the enrollment invitation.")
+                completionHandler(.cancelAuthenticationChallenge, nil)
+                return
+            }
+            guard SecTrustSetAnchorCertificates(trust, [leaf] as CFArray) == errSecSuccess,
+                  SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess,
+                  SecTrustEvaluateWithError(trust, &trustError) else {
+                report("Pinned certificate failed Apple trust evaluation (\(trustError.map { CFErrorGetCode($0) } ?? 0)).")
+                completionHandler(.cancelAuthenticationChallenge, nil)
+                return
+            }
+            report("Pinned certificate and server identity verified.")
+        } else {
+            guard SecTrustEvaluateWithError(trust, &trustError) else {
+                report("Server certificate failed Apple system trust evaluation (\(trustError.map { CFErrorGetCode($0) } ?? 0)).")
+                completionHandler(.cancelAuthenticationChallenge, nil)
+                return
+            }
+            report("Server certificate and identity verified by Apple system trust.")
         }
-        report("Pinned certificate and server identity verified.")
         completionHandler(.useCredential, URLCredential(trust: trust))
     }
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         completionHandler(nil)
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        let unsent = metrics.transactionMetrics.allSatisfy {
+            $0.connectEndDate == nil && $0.secureConnectionStartDate == nil
+                && $0.requestStartDate == nil && $0.response == nil
+                && $0.countOfRequestHeaderBytesSent == 0 && $0.countOfRequestBodyBytesSent == 0
+        }
+        lock.withLock { requestUnsent = unsent }
     }
 }
 
@@ -117,19 +144,33 @@ final class Connection: NSObject, WCSessionDelegate, @unchecked Sendable {
 
     private func exchange(_ op: String, _ data: [String: String]) async throws -> (Data, Int) {
         guard ["pending", "enroll", "approve", "deny", "push-token"].contains(op) else { throw PilotError("Unknown operation.") }
-        let transport = try PinnedSession(Invitation.load())
+        let invitation = try Invitation.load()
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 12
-        let session = URLSession(configuration: config, delegate: transport, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
-        var req = URLRequest(url: transport.endpoint.appendingPathComponent("approvals").appendingPathComponent(op))
+        var req = URLRequest(url: invitation.endpoint.appendingPathComponent("approvals").appendingPathComponent(op))
         req.httpMethod = "POST"
         req.httpBody = try JSONEncoder().encode(data)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        do {
-            let (bytes, response) = try await session.data(for: req)
-            return (bytes, (response as? HTTPURLResponse)?.statusCode ?? 0)
-        } catch { throw transport.diagnosis(error) }
+        var retryDelays = [Duration.milliseconds(800), .milliseconds(1600)].makeIterator()
+        while true {
+            try Task.checkCancellation()
+            // Give each attempt its own trust state and transfer metrics.
+            let transport = try ApprovalSession(invitation)
+            let session = URLSession(configuration: config, delegate: transport, delegateQueue: nil)
+            defer { session.finishTasksAndInvalidate() }
+            do {
+                let (bytes, response) = try await session.data(for: req)
+                return (bytes, (response as? HTTPURLResponse)?.statusCode ?? 0)
+            } catch {
+                try Task.checkCancellation()
+                guard let code = (error as? URLError)?.code,
+                      [.cannotConnectToHost, .dnsLookupFailed, .notConnectedToInternet].contains(code),
+                      transport.canRetry, let delay = retryDelays.next() else {
+                    throw transport.diagnosis(error)
+                }
+                try await Task.sleep(for: delay)
+            }
+        }
     }
 
     func checkEnrollmentConnection() async throws {
@@ -141,7 +182,7 @@ final class Connection: NSObject, WCSessionDelegate, @unchecked Sendable {
         }
     }
 
-    private func postPinned(_ op: String, _ data: [String: String]) async throws -> Data {
+    private func postDirect(_ op: String, _ data: [String: String]) async throws -> Data {
         let (bytes, status) = try await exchange(op, data)
         guard status == 200 else {
             throw PilotError("The approval server rejected the request. Refresh the list or renew the invitation.")
@@ -169,7 +210,7 @@ final class Connection: NSObject, WCSessionDelegate, @unchecked Sendable {
             return try await postViaPhone(op, data)
         }
         #endif
-        return try await postPinned(op, data)
+        return try await postDirect(op, data)
     }
 
     #if os(watchOS)
@@ -193,6 +234,14 @@ final class Connection: NSObject, WCSessionDelegate, @unchecked Sendable {
             code = watchCode
         }
         #endif
-        _ = try await post("enroll", DeviceKeys.enrollment(code: code))
+        let enrollment = try DeviceKeys.enrollment(code: code)
+        // Recover a lost response by proving ownership of the freshly made key.
+        do {
+            _ = try await post("enroll", enrollment)
+        } catch {
+            let original = error
+            do { _ = try await post("pending", DeviceKeys.signed("pending")) }
+            catch { throw original }
+        }
     }
 }

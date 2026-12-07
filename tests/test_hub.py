@@ -9,6 +9,7 @@ import io
 import logging
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastmcp import Client, FastMCP
@@ -78,6 +79,104 @@ def test_example_config_is_valid():
     assert len(hub.agent_allow(config, config["agents"]["assistant"])) == 9
     assert len(hub.agent_allow(config, config["agents"]["ide"])) == 6
     assert hub.check(config, now=0) == 0
+
+
+@pytest.fixture
+def approvals_config():
+    config = _base_config()
+    config["upstreams"]["fastmail"] = {"url": "https://mail.example.test/mcp"}
+    config["agents"]["a1"]["allow"].append("fastmail_delete_email")
+    config["approvals"] = dict(host="127.0.0.1", port=19899,
+                               device_dir="devices", agents=["a1"])
+    return config
+
+
+def test_approvals_requires_every_effective_trash_holder(approvals_config):
+    config = approvals_config
+    config["groups"]["trash"] = {"allow": ["fastmail_delete_email"]}
+    config["agents"]["a2"]["groups"] = ["trash"]
+    with pytest.raises(ValueError, match="agent 'a2' needs Fastmail Trash"):
+        hub.validate_config(config)
+    config["approvals"]["agents"].append("a2")
+    hub.validate_config(config)
+    del config["approvals"]["agents"]
+    hub.validate_config(config)
+
+
+@pytest.mark.parametrize("reader", ["op", "./reader", "~/reader", "", 42])
+def test_approvals_rejects_relative_key_reader(approvals_config, reader):
+    config = approvals_config
+    config["approvals"]["key_reader"] = reader
+    hub.resolve_paths(config, ROOT)
+    assert config["approvals"]["key_reader"] == reader
+    with pytest.raises(ValueError, match="key_reader must be an absolute path"):
+        hub.validate_config(config)
+
+
+def test_approvals_accepts_absolute_key_reader(approvals_config, tmp_path):
+    approvals_config["approvals"]["key_reader"] = str(tmp_path / "key-reader")
+    hub.validate_config(approvals_config)
+
+
+def test_reload_uses_system_ps(tmp_path, monkeypatch):
+    config = hub.resolve_paths(_base_config(tmp_path), tmp_path)
+    monkeypatch.setattr(hub, "_locked_pid", lambda _: 123)
+
+    def run(argv, **_):
+        assert argv == ["/bin/ps", "-p", "123", "-o", "command="]
+        return SimpleNamespace(stdout="unrelated")
+
+    monkeypatch.setattr(hub.subprocess, "run", run)
+    assert hub.reload_running(config) == 1
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "127.0.0.2", "::1"])
+def test_approvals_accepts_plain_http_on_loopback(approvals_config, host):
+    approvals_config["approvals"].update(host=host, tls=False)
+    hub.validate_config(approvals_config)
+
+
+@pytest.mark.parametrize("host", ["192.0.2.1", "2001:db8::1", "0.0.0.0", "::"])
+def test_approvals_rejects_plain_http_off_loopback(approvals_config, host):
+    approvals_config["approvals"].update(host=host, tls=False)
+    with pytest.raises(ValueError, match="tls = false requires a loopback IP"):
+        hub.validate_config(approvals_config)
+
+
+def test_approvals_tls_defaults_to_true(approvals_config):
+    approvals_config["approvals"]["host"] = "192.0.2.1"
+    hub.validate_config(approvals_config)
+    approvals_config["approvals"]["tls"] = "false"
+    with pytest.raises(ValueError, match="tls must be true or false"):
+        hub.validate_config(approvals_config)
+
+
+@pytest.mark.parametrize("url", [
+    "https://approvals.example.test", "https://approvals.example.test:8443",
+    "https://[::1]:8443",
+])
+def test_approvals_accepts_an_external_https_origin(approvals_config, url):
+    approvals_config["approvals"]["external_url"] = url
+    hub.validate_config(approvals_config)
+
+
+@pytest.mark.parametrize("url", [
+    443, "http://approvals.example.test", "https://", "https://*",
+    "https://approvals.example.test/", "https://approvals.example.test/approvals",
+    "https://approvals.example.test?q=x", "https://approvals.example.test#x",
+    "https://approvals.example.test?", "https://approvals.example.test#",
+    "https://user@approvals.example.test", "https://approvals.example.test:99999",
+])
+def test_approvals_rejects_invalid_external_urls(approvals_config, url):
+    approvals_config["approvals"]["external_url"] = url
+    with pytest.raises(ValueError, match=r"\[approvals\] external_url"):
+        hub.validate_config(approvals_config)
+
+
+def test_approvals_rejects_unknown_keys(approvals_config):
+    approvals_config["approvals"]["external_ur"] = "https://approvals.example.test"
+    with pytest.raises(ValueError, match="unknown keys: external_ur"):
+        hub.validate_config(approvals_config)
 
 
 def test_validation_rejects_bad_configs():

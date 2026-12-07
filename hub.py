@@ -9,6 +9,8 @@ Usage:
     hub.py serve      [--config FILE]   run the hub
     hub.py check      [--config FILE]   validate the config, show agents
     hub.py reload     [--config FILE]   reload [agents]/[groups] (SIGHUP)
+    hub.py devices list|revoke [ROLE] [--config FILE]
+                                        manage approval device enrollment
     hub.py authorize  UPSTREAM [--config FILE]
                                         one-time OAuth sign-in (browser)
     hub.py tools      [UPSTREAM] [--config FILE]
@@ -82,6 +84,8 @@ from mcp.types import ToolAnnotations  # noqa: E402
 from starlette.responses import HTMLResponse, Response  # noqa: E402
 
 import mail_approvals  # noqa: E402
+from apns import DEFAULT_KEY_READER  # noqa: E402
+from pilot_devices import DEVICE_ROLES, device_command  # noqa: E402
 
 DENIED = "tool not available"
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -243,10 +247,9 @@ def resolve_paths(config, base):
     hub["oauth_dir"] = str(
         _resolve_path(hub.get("oauth_dir", state / "oauth"), base))
     approvals = config.get("approvals")
-    if isinstance(approvals, dict):
-        for key in ("device_dir", "key_reader"):
-            if isinstance(approvals.get(key), str) and approvals[key]:
-                approvals[key] = str(_resolve_path(approvals[key], base))
+    if isinstance(approvals, dict) and isinstance(
+            directory := approvals.get("device_dir"), str) and directory:
+        approvals["device_dir"] = str(_resolve_path(directory, base))
     return config
 
 
@@ -547,7 +550,8 @@ def validate_config(config):
     if "approvals" in config:
         approval = config["approvals"]
         _check_keys("[approvals]", approval,
-                    {"host", "port", "device_dir", "key_reader", "agents"})
+                    {"host", "port", "device_dir", "key_reader", "agents",
+                     "tls", "external_url"})
         for key in ("host", "device_dir"):
             if not isinstance(approval.get(key), str) or not approval[key]:
                 raise ValueError(f"[approvals] needs {key}")
@@ -555,24 +559,38 @@ def validate_config(config):
             host = ipaddress.ip_address(approval["host"])
         except ValueError:
             raise ValueError("[approvals] host must be an IP address") from None
+        tls = approval.get("tls", True)
+        if not isinstance(tls, bool):
+            raise ValueError("[approvals] tls must be true or false")
+        if not tls and not host.is_loopback:
+            raise ValueError("[approvals] tls = false requires a loopback IP")
         if host.is_unspecified:
             raise ValueError("[approvals] must bind a specific interface")
+        if "external_url" in approval:
+            external_origin(approval["external_url"], section="approvals")
         port = approval.get("port")
         if (type(port) is not int or not 0 < port < 65536
                 or port == config["hub"].get("port", 18797)):
             raise ValueError("[approvals] needs a separate TCP port")
-        reader = approval.get("key_reader", "op")
-        if not isinstance(reader, str) or not reader:
-            raise ValueError("[approvals] key_reader must be a path")
-        agents = approval.get("agents")
-        _check_string_list("[approvals]", "agents", agents)
-        if not agents or len(agents) != len(set(agents)):
-            raise ValueError("[approvals] needs distinct agents")
-        for agent in agents:
-            spec = config["agents"].get(agent)
-            allowed = agent_allow(config, spec) if spec is not None else ()
-            if mail_approvals.TRASH_TOOL not in allowed:
-                raise ValueError(f"agent {agent!r} needs Fastmail Trash")
+        reader = approval.get("key_reader", DEFAULT_KEY_READER)
+        if not isinstance(reader, str) or not Path(reader).is_absolute():
+            raise ValueError("[approvals] key_reader must be an absolute path")
+        if "fastmail" not in config["upstreams"]:
+            raise ValueError("[approvals] needs a Fastmail upstream")
+        if "agents" in approval:
+            agents = approval["agents"]
+            _check_string_list("[approvals]", "agents", agents)
+            if len(agents) != len(set(agents)):
+                raise ValueError("[approvals] needs distinct agents")
+            holders = {
+                name for name, spec in config.get("agents", {}).items()
+                if mail_approvals.TRASH_TOOL in agent_allow(config, spec)
+            }
+            if extra := sorted(set(agents) - holders):
+                raise ValueError(f"agent {extra[0]!r} needs Fastmail Trash")
+            if omitted := sorted(holders - set(agents)):
+                raise ValueError(
+                    f"agent {omitted[0]!r} needs Fastmail Trash approval")
 
 
 def is_loopback(host):
@@ -584,14 +602,21 @@ def is_loopback(host):
         return False
 
 
-def external_origin(url):
-    """The origin of [hub] external_url, the hub's name outside this host.
+def external_origin(url, *, section="hub"):
+    """The HTTPS origin of a listener outside this host.
 
     It must be https://HOST or https://HOST:PORT, with nothing after it.
     """
-    problem = "[hub] external_url must be https://HOST[:PORT] with no path"
-    parts = urlsplit(url)
+    if not isinstance(url, str):
+        raise ValueError(f"[{section}] external_url must be a string")
+    problem = f"[{section}] external_url must be https://HOST[:PORT]"
+    if section == "approvals" and not re.fullmatch(
+        r"https://(?:[a-z0-9._-]+|\[[0-9a-f:.]+\])(?::[0-9]+)?",
+        url, flags=re.IGNORECASE | re.ASCII,
+    ):
+        raise ValueError(problem)
     try:
+        parts = urlsplit(url)
         port = parts.port
     except ValueError as exc:
         raise ValueError(problem) from exc
@@ -846,6 +871,12 @@ class Policy(Middleware):
         if self.approvals and self.approvals.requires(agent, tool):
             arguments = context.message.arguments or {}
             try:
+                self.approvals.check_cooldown(agent, self.approvals.clock())
+            except ToolError:
+                self.audit.write(agent=agent, tool=tool, method="tools/call",
+                                 decision="deny", error="ApprovalCooldown")
+                raise
+            try:
                 review = await self.approvals.review(arguments)
                 # Policy may have been reloaded during the Fastmail read.
                 if not self.approval_allowed(agent, tool):
@@ -854,9 +885,14 @@ class Policy(Middleware):
                 self.audit.write(agent=agent, tool=tool, method="tools/call",
                                  decision="deny", error="ApprovalReviewFailed")
                 raise
-            identifier = self.approvals.request(
-                self.audit, agent, tool, arguments, review=review,
-            )
+            try:
+                identifier = self.approvals.request(
+                    self.audit, agent, tool, arguments, review=review,
+                )
+            except ToolError:
+                self.audit.write(agent=agent, tool=tool, method="tools/call",
+                                 decision="deny", error="ApprovalQueueRejected")
+                raise
             raise ToolError(f"Approval pending: {identifier}. Do not retry.")
         start = time.monotonic()
         error = None
@@ -1360,8 +1396,7 @@ def build(config, *, config_path=None, approvals=None):
         proxy.add_middleware(gate)
         hub.mount(proxy, namespace=name)
         if name == "fastmail" and "approvals" in config:
-            policy.approvals = mail_approvals.MailApprovals(
-                config["approvals"]["agents"], proxy)
+            policy.approvals = mail_approvals.MailApprovals(proxy)
     hub.add_middleware(policy)
     status_route(hub, config, audit, health)
     hub.reload_policy = reload_policy
@@ -1425,10 +1460,20 @@ def serve(config, config_path):
             "clear text unless TLS terminates in front of the hub", h["host"],
         )
     pid_file, pid_fd = _claim_pid_file(config)
+    previous_term_handler = None
     try:
         options = dict(host=h["host"], port=h["port"], path=h["path"],
                        show_banner=False, **host_guard(config))
         if "approvals" in config:
+            # Uvicorn re-raises SIGTERM after stopping MCP. Let the outer
+            # context close the other listeners before the process exits.
+            if (threading.current_thread() is threading.main_thread()
+                    and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL):
+                def exit_on_term(signum, _frame):
+                    raise SystemExit(128 + signum)
+
+                previous_term_handler = signal.signal(
+                    signal.SIGTERM, exit_on_term)
             policy = next(m for m in hub.middleware if isinstance(m, Policy))
             asyncio.run(mail_approvals.serve(
                 hub, options, config["approvals"], policy))
@@ -1440,6 +1485,8 @@ def serve(config, config_path):
         except OSError:
             pass
         os.close(pid_fd)
+        if previous_term_handler is not None:
+            signal.signal(signal.SIGTERM, previous_term_handler)
 
 
 def check(config, *, now=None):
@@ -1471,7 +1518,7 @@ def reload_running(config, *, timeout=5.0):
         print(f"reload: no running hub holds {pid_file}", file=sys.stderr)
         return 1
     command = subprocess.run(
-        ["ps", "-p", str(pid), "-o", "command="],
+        ["/bin/ps", "-p", str(pid), "-o", "command="],
         capture_output=True, text=True, check=False,
     ).stdout
     if "hub.py" not in command or "serve" not in command:
@@ -1649,6 +1696,11 @@ def _parser():
     with_config(sub.add_parser("serve", help="run the hub"))
     with_config(sub.add_parser("check", help="validate the config"))
     with_config(sub.add_parser("reload", help="reload agents and groups"))
+    p = sub.add_parser("devices", help="manage enrolled approval devices")
+    devices = p.add_subparsers(dest="device_action", required=True)
+    with_config(devices.add_parser("list", help="show device key fingerprints"))
+    revoke = devices.add_parser("revoke", help="revoke an enrolled role")
+    with_config(revoke).add_argument("role", choices=DEVICE_ROLES)
     p = with_config(sub.add_parser("authorize", help="OAuth sign-in"))
     p.add_argument("upstream")
     p = with_config(sub.add_parser("tools", help="list upstream tools"))
@@ -1691,6 +1743,32 @@ def main(argv=None):
         return check(config)
     if args.command == "reload":
         return reload_running(config)
+    if args.command == "devices":
+        try:
+            validate_config(config)
+            if "approvals" not in config:
+                raise ValueError("[approvals] is not configured")
+            directory = Path(config["approvals"]["device_dir"])
+            pid_file = _pid_file(config)
+
+            def running():
+                return _locked_pid(pid_file) is not None
+
+            if args.device_action == "list":
+                devices = device_command(directory, "list", hub_running=running)
+                for role, fingerprints in devices.items():
+                    print(f"{role}  read {fingerprints['read']}  "
+                          f"approve {fingerprints['approve']}")
+                if not devices:
+                    print("No enrolled devices.")
+            else:
+                device_command(directory, f"revoke {args.role}",
+                               hub_running=running)
+                print(f"Revoked {args.role}.")
+        except (OSError, ValueError) as exc:
+            print(f"devices: {exc}", file=sys.stderr)
+            return 1
+        return 0
     if args.command in ("authorize", "tools"):
         try:
             validate_config(config)
