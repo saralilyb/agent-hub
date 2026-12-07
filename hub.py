@@ -81,10 +81,11 @@ from key_value.aio.wrappers.encryption import (  # noqa: E402
     FernetEncryptionWrapper,
 )
 from mcp.types import ToolAnnotations  # noqa: E402
-from starlette.responses import HTMLResponse, Response  # noqa: E402
+from starlette.responses import HTMLResponse, JSONResponse, Response  # noqa: E402
 
 import mail_approvals  # noqa: E402
 from apns import DEFAULT_KEY_READER  # noqa: E402
+from approvals import check_argument_size  # noqa: E402
 from pilot_devices import DEVICE_ROLES, device_command  # noqa: E402
 
 DENIED = "tool not available"
@@ -552,6 +553,10 @@ def validate_config(config):
         _check_keys("[approvals]", approval,
                     {"host", "port", "device_dir", "key_reader", "agents",
                      "tls", "external_url"})
+        gated = mail_approvals.gated_tools(config["upstreams"])
+        if not gated:
+            raise ValueError("[approvals] needs a gated upstream "
+                             "(fastmail, todoist, or logseq)")
         for key in ("host", "device_dir"):
             if not isinstance(approval.get(key), str) or not approval[key]:
                 raise ValueError(f"[approvals] needs {key}")
@@ -575,22 +580,21 @@ def validate_config(config):
         reader = approval.get("key_reader", DEFAULT_KEY_READER)
         if not isinstance(reader, str) or not Path(reader).is_absolute():
             raise ValueError("[approvals] key_reader must be an absolute path")
-        if "fastmail" not in config["upstreams"]:
-            raise ValueError("[approvals] needs a Fastmail upstream")
         if "agents" in approval:
             agents = approval["agents"]
             _check_string_list("[approvals]", "agents", agents)
             if len(agents) != len(set(agents)):
                 raise ValueError("[approvals] needs distinct agents")
-            holders = {
-                name for name, spec in config.get("agents", {}).items()
-                if mail_approvals.TRASH_TOOL in agent_allow(config, spec)
-            }
+            holders = set()
+            for name, spec in config["agents"].items():
+                if tools := sorted(gated & agent_allow(config, spec)):
+                    if name not in agents:
+                        raise ValueError(
+                            f"agent {name!r} needs approval for "
+                            + ", ".join(tools))
+                    holders.add(name)
             if extra := sorted(set(agents) - holders):
-                raise ValueError(f"agent {extra[0]!r} needs Fastmail Trash")
-            if omitted := sorted(holders - set(agents)):
-                raise ValueError(
-                    f"agent {omitted[0]!r} needs Fastmail Trash approval")
+                raise ValueError(f"agent {extra[0]!r} has no gated tools")
 
 
 def is_loopback(host):
@@ -672,15 +676,44 @@ class Audit:
         self._seed_recent()
 
     def _seed_recent(self):
-        if not self.path.exists():
-            return
-        with self.path.open() as f:
-            lines = collections.deque(f, maxlen=self._recent.maxlen)
-        for line in lines:
+        self._recent.extend(self.read_tail(self._recent.maxlen))
+
+    def read_tail(self, max_lines=2000, max_bytes=512 * 1024):
+        """Read a bounded window of audit records in write order."""
+        lines = []
+        with self._lock:
+            for index in range(max(0, self._backups) + 1):
+                if max_bytes <= 0 or len(lines) >= max_lines:
+                    break
+                path = self.path if index == 0 else Path(f"{self.path}.{index}")
+                try:
+                    with path.open("rb") as stream:
+                        size = stream.seek(0, os.SEEK_END)
+                        start = max(0, size - max_bytes)
+                        partial = False
+                        if start:
+                            stream.seek(start - 1)
+                            partial = stream.read(1) != b"\n"
+                        else:
+                            stream.seek(0)
+                        data = stream.read(size - start)
+                except OSError:
+                    break
+                max_bytes -= len(data)
+                if partial:
+                    _, _, data = data.partition(b"\n")
+                lines.extend(
+                    reversed(data.splitlines()[-(max_lines - len(lines)):])
+                )
+        events = []
+        for line in reversed(lines):
             try:
-                self._recent.append(json.loads(line))
-            except json.JSONDecodeError:
+                event = json.loads(line)
+            except (ValueError, RecursionError):
                 continue
+            if isinstance(event, dict):
+                events.append(event)
+        return events
 
     def _rotate_locked(self):
         if self._max_bytes <= 0 or not self.path.exists():
@@ -694,7 +727,8 @@ class Audit:
                 os.replace(src, dst)
 
     def write(self, **fields):
-        fields["ts"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        fields["ts"] = dt.datetime.now().astimezone().isoformat(
+            timespec="milliseconds")
         line = json.dumps(fields, sort_keys=True) + "\n"
         with self._lock:
             self._rotate_locked()
@@ -870,30 +904,34 @@ class Policy(Middleware):
             raise ToolError(DENIED)
         if self.approvals and self.approvals.requires(agent, tool):
             arguments = context.message.arguments or {}
+            conditional = tool in self.approvals.conditional
+            if not conditional:
+                self.check_approval_cooldown(agent, tool)
             try:
-                self.approvals.check_cooldown(agent, self.approvals.clock())
-            except ToolError:
-                self.audit.write(agent=agent, tool=tool, method="tools/call",
-                                 decision="deny", error="ApprovalCooldown")
-                raise
-            try:
-                review = await self.approvals.review(arguments)
-                # Policy may have been reloaded during the Fastmail read.
+                check_argument_size(arguments)
+                required, review = await self.approvals.prepare(tool, arguments)
+                # The review and classification can race with a policy reload.
                 if not self.approval_allowed(agent, tool):
                     raise ToolError(DENIED)
             except ToolError:
                 self.audit.write(agent=agent, tool=tool, method="tools/call",
                                  decision="deny", error="ApprovalReviewFailed")
                 raise
-            try:
-                identifier = self.approvals.request(
-                    self.audit, agent, tool, arguments, review=review,
-                )
-            except ToolError:
-                self.audit.write(agent=agent, tool=tool, method="tools/call",
-                                 decision="deny", error="ApprovalQueueRejected")
-                raise
-            raise ToolError(f"Approval pending: {identifier}. Do not retry.")
+            if required:
+                if conditional:
+                    self.check_approval_cooldown(agent, tool)
+                try:
+                    identifier = self.approvals.request(
+                        self.audit, agent, tool, arguments, review=review,
+                    )
+                except ToolError:
+                    self.audit.write(
+                        agent=agent, tool=tool, method="tools/call",
+                        decision="deny", error="ApprovalQueueRejected",
+                    )
+                    raise
+                raise ToolError(
+                    f"Approval pending: {identifier}. Do not retry.")
         start = time.monotonic()
         error = None
         try:
@@ -911,6 +949,14 @@ class Policy(Middleware):
                 decision="allow", error=error,
                 ms=round((time.monotonic() - start) * 1000),
             )
+
+    def check_approval_cooldown(self, agent, tool):
+        try:
+            self.approvals.check_cooldown(agent, self.approvals.clock())
+        except ToolError:
+            self.audit.write(agent=agent, tool=tool, method="tools/call",
+                             decision="deny", error="ApprovalCooldown")
+            raise
 
     # Resources and prompts are off: list nothing, read nothing.
     async def on_list_resources(self, context, call_next):
@@ -1177,7 +1223,7 @@ def upstream_proxy(name, spec, store, client_name="agent-hub"):
 # -- Status page ------------------------------------------------------------
 
 
-def status_route(hub, config, audit, health):
+def status_route(hub, config, audit, health, approvals=None):
     status = config["hub"].get("status", {})
     password = resolve_value(status["password"]) if status else None
     expected_user = status.get("user", "admin")
@@ -1198,13 +1244,118 @@ def status_route(hub, config, audit, health):
         return user_ok and pass_ok
 
     @hub.custom_route("/status", methods=["GET"])
-    async def page(request):
+    @hub.custom_route("/status/timeline.json", methods=["GET"])
+    async def status_page(request):
+        headers = {"Cache-Control": "no-store"}
         if not password or not authorized(request):
+            headers["WWW-Authenticate"] = 'Basic realm="agent-hub"'
             return Response(
-                "authentication required", status_code=401,
-                headers={"WWW-Authenticate": 'Basic realm="agent-hub"'},
+                "authentication required", status_code=401, headers=headers,
             )
-        return HTMLResponse(render_status(config, audit, health))
+        if request.url.path.endswith("/timeline.json"):
+            return JSONResponse(approval_status(audit, approvals),
+                                headers=headers)
+        return HTMLResponse(render_status(config, audit, health, approvals),
+                            headers=headers)
+
+
+def audit_timestamp(value):
+    if isinstance(value, str):
+        try:
+            stamp = dt.datetime.fromisoformat(value)
+            if stamp.tzinfo is not None:
+                return stamp
+        except ValueError:
+            pass
+    return None
+
+
+def elapsed_ms(start, end):
+    if start is not None and end is not None and start <= end:
+        return round((end - start).total_seconds() * 1000)
+    return None
+
+
+def approval_timeline(events):
+    by_request = {}
+    for event in events:
+        identifier = event.get("request_id")
+        if (event.get("method") in ("approval", "apns")
+                and isinstance(identifier, str) and identifier):
+            by_request.setdefault(identifier, []).append(event)
+    timeline = []
+    terminal = {"denied", "expired", "aborted", "succeeded", "unknown"}
+    states = terminal | {"pending", "approved", "dispatching"}
+    for identifier, request_events in by_request.items():
+        entry = dict.fromkeys(("agent", "tool", "call_sha256", "created_ts",
+                               "device", "apns", "decision_ms", "dispatch_ms",
+                               "total_ms"))
+        entry.update(request_id=identifier, state="incomplete")
+        created = None
+        for event in request_events:
+            decision = event.get("decision")
+            if not isinstance(decision, str):
+                continue
+            if event["method"] == "apns":
+                status = event.get("status")
+                entry["apns"] = (
+                    f"{decision} ({status})" if type(status) is int
+                    else decision
+                )
+                continue
+            for key in ("agent", "tool", "call_sha256"):
+                if isinstance(value := event.get(key), str):
+                    entry[key] = value[:12] if key == "call_sha256" else value
+            state = "expired" if decision == "cancelled" else decision
+            if state not in states:
+                continue
+            entry["state"] = state
+            stamp = audit_timestamp(event.get("ts"))
+            if state == "pending" and created is None and stamp is not None:
+                created = stamp
+                entry["created_ts"] = event["ts"]
+            if state in ("approved", "denied"):
+                device = event.get("device")
+                if device in DEVICE_ROLES:
+                    entry["device"] = device
+                entry["decision_ms"] = elapsed_ms(created, stamp)
+            if state in terminal:
+                entry["total_ms"] = elapsed_ms(created, stamp)
+            if state in ("succeeded", "unknown"):
+                ms = event.get("ms")
+                if type(ms) is int and ms >= 0:
+                    entry["dispatch_ms"] = ms
+        first_seen = audit_timestamp(request_events[0].get("ts"))
+        stamp = created or first_seen
+        timeline.append((stamp, entry))
+    # Reverse write order breaks ties in older logs with second precision.
+    timeline.reverse()
+    earliest = dt.datetime.min.replace(tzinfo=dt.UTC)
+    timeline.sort(key=lambda item: item[0] or earliest, reverse=True)
+    return [entry for _, entry in timeline[:100]]
+
+
+def approval_status(audit, approvals):
+    pending = []
+    if approvals is not None:
+        now = approvals.clock()
+        approvals.expire(audit, now=now)
+        pending = [
+            {"request_id": identifier, "agent": item.agent, "tool": item.tool,
+             "age_seconds": max(0, int(now - item.created_at))}
+            for identifier, item in reversed(approvals.pending.items())
+        ]
+    timeline = approval_timeline(audit.read_tail())
+    return {"pending": pending, "timeline": timeline}
+
+
+def approval_marks(config):
+    if "approvals" not in config:
+        return {}
+    return {
+        t: " (a*)" if t in mail_approvals.CONDITIONALLY_GATED else " (a)"
+        for t in mail_approvals.gated_tools(config["upstreams"])
+    }
 
 
 def _expiry_label(spec, now=None):
@@ -1220,9 +1371,27 @@ def _expiry_label(spec, now=None):
     return label
 
 
-def render_status(config, audit, health):
-    e = html.escape
+def render_status(config, audit, health, approvals=None):
+    def e(value):
+        return html.escape(str(value)) if value is not None else ""
+
+    def approval_rows(items, keys):
+        rows = []
+        for item in items:
+            identifier = item["request_id"]
+            cells = "".join(f"<td>{e(item[key])}</td>" for key in keys)
+            rows.append(f'<tr><td title="{e(identifier)}">'
+                        f'{e(identifier[:8])}</td>{cells}</tr>')
+        return "".join(rows)
+
+    status = approval_status(audit, approvals)
+    pending = approval_rows(status["pending"], ("agent", "tool", "age_seconds"))
+    timeline = approval_rows(status["timeline"], (
+        "created_ts", "agent", "tool", "state", "device", "apns",
+        "decision_ms", "dispatch_ms", "total_ms", "call_sha256",
+    ))
     reads = read_tools(config)
+    marks = approval_marks(config)
     rows = []
     for name, spec in config["upstreams"].items():
         state = health.state.get(name, {})
@@ -1234,7 +1403,7 @@ def render_status(config, audit, health):
     agents = []
     for name, spec in config["agents"].items():
         tools = ", ".join(
-            e(t) + ("" if t in reads else " (w)")
+            e(t + marks.get(t, "") + ("" if t in reads else " (w)"))
             for t in sorted(agent_allow(config, spec))
         )
         groups = spec.get("groups", [])
@@ -1268,13 +1437,22 @@ vertical-align:top}}
 </style>
 <h1>{title}</h1>
 <p>Read-only. Policy lives in the hub's config file. Upstream health covers
-this process since it started. (w) marks a tool outside every read group.</p>
+this process since it started. (w) marks a tool outside every read group.
+(a) requires device approval. (a*) requires it conditionally.</p>
 <h2>Upstreams</h2>
 <table><tr><th>name</th><th>auth</th><th>last ok</th><th>last error</th></tr>
 {''.join(rows)}</table>
 <h2>Agents</h2>
 <table><tr><th>agent</th><th>expires</th><th>mode</th><th>allowed tools</th>
 </tr>{''.join(agents)}</table>
+<h2>Pending Approvals</h2>
+<table><tr><th>request</th><th>agent</th><th>tool</th><th>age (s)</th></tr>
+{pending}</table>
+<h2>Approval Timeline</h2>
+<table><tr><th>request</th><th>created</th><th>agent</th><th>tool</th>
+<th>state</th><th>device</th><th>APNs</th><th>decision (ms)</th>
+<th>dispatch (ms)</th><th>total (ms)</th><th>call hash</th></tr>
+{timeline}</table>
 <h2>Last 100 events</h2>
 <table><tr><th>time</th><th>agent</th><th>method</th><th>tool</th>
 <th>decision</th><th>error</th><th>ms</th></tr>{''.join(events)}</table>
@@ -1387,18 +1565,20 @@ def build(config, *, config_path=None, approvals=None):
         lifespan=lifespan,
     )
     by_up = _allowed_agents_by_upstream(config["upstreams"], allow_map)
+    proxies = {}
     for name, spec in config["upstreams"].items():
         proxy, shared = upstream_proxy(name, spec, store, hub_cfg["name"])
+        proxies[name] = proxy
         if shared is not None:
             shared_clients.append(shared)
         gate = UpstreamGate(name, by_up[name], health, shared)
         gates[name] = gate
         proxy.add_middleware(gate)
         hub.mount(proxy, namespace=name)
-        if name == "fastmail" and "approvals" in config:
-            policy.approvals = mail_approvals.MailApprovals(proxy)
+    if "approvals" in config:
+        policy.approvals = mail_approvals.MailApprovals(proxies)
     hub.add_middleware(policy)
-    status_route(hub, config, audit, health)
+    status_route(hub, config, audit, health, policy.approvals)
     hub.reload_policy = reload_policy
     return hub
 
@@ -1496,11 +1676,14 @@ def check(config, *, now=None):
         print(f"invalid: {exc}", file=sys.stderr)
         return 1
     status = 0
+    marks = approval_marks(config)
     for name, spec in config.get("agents", {}).items():
         label = _expiry_label(spec, now)
         tools = agent_allow(config, spec)
         mode = " read-only" if spec.get("read_only") else ""
         print(f"{name}: {len(tools)} tools{mode}, expires {label}")
+        if gated := sorted(tools & marks.keys()):
+            print("  " + ", ".join(t + marks[t] for t in gated))
         if "(expired)" in label:
             status = 1
     for where in secret_literals(config):

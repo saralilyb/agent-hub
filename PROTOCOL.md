@@ -111,14 +111,14 @@ acceptance or failure with the request ID. After a Watch tap, check the
 signed decision and read back the mailbox. A provider failure leaves the
 request pending and available in the app.
 
-## Fastmail Trash on the configured hub
+## Tool approvals on the configured hub
 
 An optional `[approvals]` table enables the device listener on the running
 hub. It requires `host` (a specific bind IP address), `port`, and
 `device_dir` (the private enrollment and APNs configuration directory).
-Every client allowed to call Fastmail Trash requires approval. Omit
-`agents` to derive that set from the tool allowlists, or list every client
-with access to Fastmail Trash. The optional `key_reader` must be an absolute
+Omit `agents` to derive the set of clients from the tool allowlists, or list
+every client with access to a gated tool, including conditional gates.
+The optional `key_reader` must be an absolute
 path to an executable that accepts `read REFERENCE`, and defaults to
 `/usr/local/bin/op`. Restart the hub to change the approval settings.
 
@@ -138,24 +138,43 @@ strips the mount path, so the backend URL supplies it again.
 tailscale serve --bg --set-path=/approvals/ http://127.0.0.1:19899/approvals
 ```
 
-`fastmail_delete_email` accepts up to ten distinct
-message IDs per approval. The hub reads each subject from Fastmail and
-includes it with the exact IDs in the signed review. Subject text is
-limited to 256 characters. The APNs alert includes the client, tool and
-request reference. The device fetches the review over HTTPS.
+All requests bind exact tool arguments in the signed review. Fastmail sends,
+Fastmail moves to Trash, Logseq block deletions, and Logseq batch property
+sets and deletions always require approval. A referenced Fastmail draft is
+read for review and checked again before sending. Replies and forwards use
+the same review for an original-message reference. Fastmail updates run
+directly only with allowlisted fields, Boolean flags, and a verified folder
+outside Junk and Trash when moving a message. Trash and update requests accept
+up to ten distinct message IDs. The hub reads each subject for the review and
+checks the Trash receipt against every approved ID.
 
-The Watch can approve or deny. The hub sends the move to Trash immediately
-on approval, then checks Fastmail's receipt against every approved ID. A
-partial or ambiguous outcome is logged as `unknown` and requires mailbox
-verification before another request. A deny consumes the request without
+Todoist comment batches run directly only when the hub verifies every
+target project is private and outside a workspace, and notifications are
+limited to `me` or `none`. Approval reviews show the full comment, target,
+sharing status and requested notifications. Logseq deletion reviews show the
+block or page and its descendant tree. The hub checks the tree again before
+dispatching the delete. Logseq block moves run directly.
+
+The APNs alert includes the client, tool and request reference. The device
+fetches the review and can approve or deny. The hub logs a partial or
+ambiguous dispatch as `unknown` and a failed pre-dispatch recheck as `aborted`.
+A deny consumes the request without
 dispatch and starts a five-minute cooldown for the requesting client.
 Each client can have four of the hub's sixteen pending requests and create
 thirty new requests in a rolling hour. The audit log correlates request
 IDs, client identity, Watch or phone decisions, and dispatch outcomes.
 
+The hub listener's `/status` and `/status/timeline.json` use the same
+`[hub.status]` Basic authentication. Both show pending request metadata
+and up to 100 recently created requests from a bounded audit tail, with
+device and APNs outcomes and elapsed times where recorded. A restart or
+policy reload drops pending requests. Reload cancellations appear as
+`expired` in the timeline. Rows without an approval decision event appear as
+`incomplete`. Status responses contain no tool arguments,
+reviews, or results.
+
 Run only one device listener per enrollment directory. The existing
 development APNs topic and pin can be carried from the dummy pilot to the
 configured hub using the same listener address and directory. The phone
 and Watch retain their previously enrolled keys. The server keeps pending
-requests in memory for up to 15 minutes and discards them on a policy reload
-or restart.
+requests in memory for up to 15 minutes.

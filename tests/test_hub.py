@@ -91,16 +91,54 @@ def approvals_config():
     return config
 
 
+@pytest.mark.parametrize("agents", [{}, {"agents": []}])
+def test_approvals_needs_a_recognized_upstream(agents):
+    config = _base_config()
+    config["upstreams"].pop("todoist")
+    config["groups"].clear()
+    config["agents"].pop("a1")
+    config["approvals"] = dict(host="127.0.0.1", port=19899,
+                               device_dir="devices", **agents)
+    with pytest.raises(ValueError, match="needs a gated upstream"):
+        hub.validate_config(config)
+
+
 def test_approvals_requires_every_effective_trash_holder(approvals_config):
     config = approvals_config
     config["groups"]["trash"] = {"allow": ["fastmail_delete_email"]}
     config["agents"]["a2"]["groups"] = ["trash"]
-    with pytest.raises(ValueError, match="agent 'a2' needs Fastmail Trash"):
+    with pytest.raises(ValueError, match="agent 'a2'.*fastmail_delete_email"):
         hub.validate_config(config)
     config["approvals"]["agents"].append("a2")
     hub.validate_config(config)
     del config["approvals"]["agents"]
     hub.validate_config(config)
+
+
+@pytest.mark.parametrize("upstream,tool", [
+    ("fastmail", "send_email"),
+    ("fastmail", "update_email"),
+    ("logseq", "deleteBlock"),
+    ("logseq", "batchDeleteBlockProperty"),
+    ("logseq", "batchSetBlockProperty"),
+    ("todoist", "add-comments"),
+])
+def test_approvals_requires_every_gated_tool_holder(upstream, tool, capsys):
+    config = _base_config()
+    config["upstreams"][upstream] = {"url": "http://127.0.0.1:1/mcp"}
+    tool = f"{upstream}_{tool}"
+    config["groups"]["gated"] = {"allow": [tool]}
+    config["agents"]["a1"]["groups"] = ["gated"]
+    config["approvals"] = dict(host="127.0.0.1", port=19899,
+                               device_dir="devices", agents=[])
+    with pytest.raises(ValueError, match=f"agent 'a1'.*{tool}"):
+        hub.validate_config(config)
+    config["approvals"]["agents"] = ["a1"]
+    assert hub.check(config) == 0
+    marker = "(a*)" if tool in {
+        "fastmail_update_email", "todoist_add-comments",
+    } else "(a)"
+    assert f"{tool} {marker}" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("reader", ["op", "./reader", "~/reader", "", 42])

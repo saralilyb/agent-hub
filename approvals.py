@@ -1,4 +1,4 @@
-"""One-use signed decisions for the in-memory dummy mailbox pilot."""
+"""One-use signed decisions for in-memory tool requests."""
 
 import asyncio
 import hashlib
@@ -11,6 +11,26 @@ from dataclasses import dataclass
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from fastmcp.exceptions import ToolError
+
+MAX_CALL_BYTES = 65536
+
+
+def canonical_json(value):
+    return json.dumps(value, allow_nan=False, ensure_ascii=False,
+                      sort_keys=True, separators=(",", ":")).encode()
+
+
+def check_argument_size(arguments):
+    try:
+        size = len(canonical_json(arguments))
+    except (TypeError, ValueError, RecursionError):
+        raise ToolError("Invalid approval arguments") from None
+    if size > MAX_CALL_BYTES:
+        raise ToolError("approval request too large")
+
+
+class DispatchAborted(Exception):
+    """An approved call failed a pre-dispatch check before any write."""
 
 
 def signed_fields(operation, *values):
@@ -31,10 +51,14 @@ class Pending:
     digest: str
     deadline: float
     agent: str
+    tool: str
+    created_at: float
 
 
 class ApprovalQueue:
     """All transitions execute on the serving event loop."""
+
+    conditional = frozenset()
 
     def __init__(self, gated, public_key, dispatch, *, clock=time.time,
                  max_pending=16, max_pending_per_agent=4,
@@ -59,6 +83,10 @@ class ApprovalQueue:
     async def review(self, arguments):
         return None
 
+    async def prepare(self, tool, arguments):
+        """Return whether the call requires approval and its device review."""
+        return True, await self.review(arguments)
+
     def expire(self, audit, *, now=None):
         if now is None:
             now = self.clock()
@@ -73,8 +101,7 @@ class ApprovalQueue:
 
     @staticmethod
     def record(audit, identifier, pending, decision, **extra):
-        call = json.loads(pending.call)
-        audit.write(agent=call["agent"], tool=call["tool"],
+        audit.write(agent=pending.agent, tool=pending.tool,
                     method="approval", request_id=identifier,
                     call_sha256=pending.digest, decision=decision, **extra)
 
@@ -85,12 +112,8 @@ class ApprovalQueue:
         fields = {"agent": agent, "tool": tool, "arguments": arguments or {}}
         if review is not None:
             fields["review"] = review
-        call = json.dumps(
-            fields,
-            allow_nan=False, ensure_ascii=False, sort_keys=True,
-            separators=(",", ":"),
-        ).encode()
-        if len(call) > 65536:
+        call = canonical_json(fields)
+        if len(call) > MAX_CALL_BYTES:
             raise ToolError("approval request too large")
         digest = hashlib.sha256(call).hexdigest()
         for identifier, pending in self.pending.items():
@@ -110,7 +133,7 @@ class ApprovalQueue:
         if len(requests) >= self.requests_per_agent_per_hour:
             raise ToolError("Approval requests are over the hourly limit")
         identifier = secrets.token_hex(16)
-        pending = Pending(call, digest, now + 900, agent)
+        pending = Pending(call, digest, now + 900, agent, tool, now)
         self.pending[identifier] = pending
         requests.append(now)
         self.record(audit, identifier, pending, "pending")
@@ -156,12 +179,16 @@ class ApprovalQueue:
         task.add_done_callback(self.running.discard)
         return await asyncio.shield(task)
 
+    async def dispatch_approved(self, call):
+        await self.dispatch(call["tool"], call["arguments"])
+
     async def _execute(self, audit, identifier, pending):
-        call = json.loads(pending.call)
         start = time.monotonic()
         try:
-            await self.dispatch(call["tool"], call["arguments"])
+            await self.dispatch_approved(json.loads(pending.call))
             outcome = "succeeded"
+        except DispatchAborted:
+            outcome = "aborted"
         except Exception:
             outcome = "unknown"
         self.record(audit, identifier, pending, outcome,

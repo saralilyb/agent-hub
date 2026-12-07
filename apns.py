@@ -21,7 +21,7 @@ def b64url(value):
 class PilotPush:
     def __init__(self, directory, registry, audit, queue, *,
                  key_reader=DEFAULT_KEY_READER,
-                 alert_body="Review the pending dummy-mail action."):
+                 alert_body="Review the pending approval request."):
         self.config_path = Path(directory) / "apns.json"
         self.registry = registry
         self.audit = audit

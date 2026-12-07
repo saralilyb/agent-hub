@@ -46,6 +46,8 @@ def test_new_request_only_and_invalid_token(tmp_path, monkeypatch):
         payload = json.loads(dict(parsed)["data-binary"])
         assert "test-private" not in json.dumps(payload)
         assert payload["aps"]["category"] == "MAIL_DECISION"
+        assert payload["aps"]["alert"]["body"] == (
+            "Review the pending approval request.")
         assert payload["digest"] == queue.pending[payload["id"]].digest
         headers = [v for k, v in parsed if k == "header"]
         assert "apns-topic: org.example.pilot" in headers

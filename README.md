@@ -37,10 +37,10 @@ for itself which tools it may use. With the hub:
 - Tools only. Resources and prompts are switched off.
 - Upstreams must speak Streamable HTTP. Local stdio servers are not
   proxied.
-- Policy is per tool. The optional approval listener queues Fastmail
-  Trash requests from selected clients for a signed device decision.
-  Other approval prompts are handled by the client using its own
-  policy and the hub's tool annotations.
+- Policy is per tool. The optional approval listener requires a signed device
+  decision for Fastmail sends and Trash moves, Logseq block deletion and batch
+  property edits, Fastmail moves to Junk or unverified folders, and Todoist
+  comments whose projects cannot all be verified as private.
 - The MCP listener serves plain HTTP. Keep it on loopback, or put TLS in
   front of it (Tailscale Serve, a reverse proxy). The optional device
   listener uses a separate port and serves HTTPS by default. It can serve
@@ -119,8 +119,11 @@ example through Tailscale Serve: `https://HOST` or `https://HOST:PORT`,
 no path).
 
 **`[hub.status]`**: `user` (default `admin`) and `password` for a
-read-only status page at `/status`: upstream health, agents with their
-tools and expiry dates, and the last 100 audit events.
+read-only status page at `/status` with upstream health, agent tools and
+expiry dates, pending approvals, an approval timeline, and recent audit
+events. `/status/timeline.json` uses the same HTTP Basic authentication and
+returns approval metadata without tool arguments or results. Both routes
+are on the hub listener and can be served through its TLS proxy.
 
 **`[upstreams.NAME]`**: `url`, optional `headers`, or `auth = "oauth"`
 with a `callback_port` and optional `scopes`. Tools appear to agents as
