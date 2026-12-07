@@ -1,0 +1,516 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 46;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		12A5E6FFC9008FAA56F4C8BB /* Connection.swift in Sources */ = {isa = PBXBuildFile; fileRef = D92F4B86F65E29987F965E3B /* Connection.swift */; };
+		18860ADB52A5C66345373C67 /* PilotApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F000EAF20C9F979B2942A16 /* PilotApp.swift */; };
+		2B3270561E70D9697DA7FF0B /* PilotApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F000EAF20C9F979B2942A16 /* PilotApp.swift */; };
+		5608F7B70B969D8B7B1CDDBD /* Mail Pilot Watch.app in Embed Watch Content */ = {isa = PBXBuildFile; fileRef = B247407A8EA888A3853FBF3E /* Mail Pilot Watch.app */; };
+		9D66C9BF16CAEB98484D4D06 /* DeviceKeys.swift in Sources */ = {isa = PBXBuildFile; fileRef = C77A90BE4359125F96F540EE /* DeviceKeys.swift */; };
+		A063027D006551A65BE6C994 /* Connection.swift in Sources */ = {isa = PBXBuildFile; fileRef = D92F4B86F65E29987F965E3B /* Connection.swift */; };
+		B2C3D4E5F60718293A4B5C6D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B5C /* Assets.xcassets */; };
+		B56BE8ED01A5FDE6F86D1BCF /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C35A18EE743419D30983CAA3 /* Foundation.framework */; };
+		C3D4E5F60718293A4B5C6D7E /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B5C /* Assets.xcassets */; };
+		E125CDC0854B914482C946DA /* DeviceKeys.swift in Sources */ = {isa = PBXBuildFile; fileRef = C77A90BE4359125F96F540EE /* DeviceKeys.swift */; };
+		F3CCB2D588E4AC47E551CB7D /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 50B641DCF88719861BFD761D /* Foundation.framework */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		33DD23C30F32AB67B337431E /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = BC5BD66875642E6F5ADD562C /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 7951D9DBB8FB44B8FEE8FE75;
+			remoteInfo = "Mail Pilot Watch";
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		75724C6321D96F712D25DB22 /* Embed Watch Content */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "$(CONTENTS_FOLDER_PATH)/Watch";
+			dstSubfolderSpec = 16;
+			files = (
+				5608F7B70B969D8B7B1CDDBD /* Mail Pilot Watch.app in Embed Watch Content */,
+			);
+			name = "Embed Watch Content";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		14A27FF54252F12A6CAE69C8 /* Signing.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
+		3BC7827362075D7B69D5D9FB /* Mail Pilot.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Mail Pilot.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		3F000EAF20C9F979B2942A16 /* PilotApp.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = PilotApp.swift; sourceTree = "<group>"; };
+		50B641DCF88719861BFD761D /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS26.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
+		A1B2C3D4E5F60718293A4B5C /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		B247407A8EA888A3853FBF3E /* Mail Pilot Watch.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Mail Pilot Watch.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		C35A18EE743419D30983CAA3 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/WatchOS.platform/Developer/SDKs/WatchOS26.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
+		C77A90BE4359125F96F540EE /* DeviceKeys.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = DeviceKeys.swift; sourceTree = "<group>"; };
+		D92F4B86F65E29987F965E3B /* Connection.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Connection.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		3AB527FCF56A0FC2552FD5F3 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B56BE8ED01A5FDE6F86D1BCF /* Foundation.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		6E8D390982B1A352B3A65D1D /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F3CCB2D588E4AC47E551CB7D /* Foundation.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		101A4BCDCD17ADD90C596111 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				3BC7827362075D7B69D5D9FB /* Mail Pilot.app */,
+				B247407A8EA888A3853FBF3E /* Mail Pilot Watch.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		17015FDFF1CBCEC6F91434A4 /* iOS */ = {
+			isa = PBXGroup;
+			children = (
+				50B641DCF88719861BFD761D /* Foundation.framework */,
+			);
+			name = iOS;
+			sourceTree = "<group>";
+		};
+		31D24D014C93E004D16499FE = {
+			isa = PBXGroup;
+			children = (
+				101A4BCDCD17ADD90C596111 /* Products */,
+				47B5AF01378712684F394AFD /* Frameworks */,
+				DF420ABDE9DCFBB0FC5A69B4 /* Sources */,
+				A1B2C3D4E5F60718293A4B5C /* Assets.xcassets */,
+				14A27FF54252F12A6CAE69C8 /* Signing.xcconfig */,
+			);
+			sourceTree = "<group>";
+		};
+		47B5AF01378712684F394AFD /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				17015FDFF1CBCEC6F91434A4 /* iOS */,
+				D1460CBC920DD3FA30537C41 /* watchOS */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		D1460CBC920DD3FA30537C41 /* watchOS */ = {
+			isa = PBXGroup;
+			children = (
+				C35A18EE743419D30983CAA3 /* Foundation.framework */,
+			);
+			name = watchOS;
+			sourceTree = "<group>";
+		};
+		DF420ABDE9DCFBB0FC5A69B4 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				C77A90BE4359125F96F540EE /* DeviceKeys.swift */,
+				D92F4B86F65E29987F965E3B /* Connection.swift */,
+				3F000EAF20C9F979B2942A16 /* PilotApp.swift */,
+			);
+			name = Sources;
+			path = Sources;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		7951D9DBB8FB44B8FEE8FE75 /* Mail Pilot Watch */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C828229BC93E0643B91ACB82 /* Build configuration list for PBXNativeTarget "Mail Pilot Watch" */;
+			buildPhases = (
+				9DBE43D56C38BBDF4A434C9C /* Sources */,
+				3AB527FCF56A0FC2552FD5F3 /* Frameworks */,
+				C77C2A61B5D92CD6B5541069 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = "Mail Pilot Watch";
+			productName = "Mail Pilot Watch";
+			productReference = B247407A8EA888A3853FBF3E /* Mail Pilot Watch.app */;
+			productType = "com.apple.product-type.application";
+		};
+		8B8F9ABB27505894FA13B519 /* Mail Pilot */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 79E46F6E3D828C492985EA50 /* Build configuration list for PBXNativeTarget "Mail Pilot" */;
+			buildPhases = (
+				71E32DF469F14AD5E64E9385 /* Sources */,
+				6E8D390982B1A352B3A65D1D /* Frameworks */,
+				ADBEAE4B8308593E35946922 /* Resources */,
+				75724C6321D96F712D25DB22 /* Embed Watch Content */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				1AE5363CADAB2E98E86CFE76 /* PBXTargetDependency */,
+			);
+			name = "Mail Pilot";
+			productName = "Mail Pilot";
+			productReference = 3BC7827362075D7B69D5D9FB /* Mail Pilot.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		BC5BD66875642E6F5ADD562C /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+			};
+			buildConfigurationList = C37F327DEB916854744D47D8 /* Build configuration list for PBXProject "Pilot" */;
+			compatibilityVersion = "Xcode 3.2";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = 31D24D014C93E004D16499FE;
+			minimizedProjectReferenceProxies = 0;
+			preferredProjectObjectVersion = 100;
+			productRefGroup = 101A4BCDCD17ADD90C596111 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				8B8F9ABB27505894FA13B519 /* Mail Pilot */,
+				7951D9DBB8FB44B8FEE8FE75 /* Mail Pilot Watch */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		ADBEAE4B8308593E35946922 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B2C3D4E5F60718293A4B5C6D /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C77C2A61B5D92CD6B5541069 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C3D4E5F60718293A4B5C6D7E /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		71E32DF469F14AD5E64E9385 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				9D66C9BF16CAEB98484D4D06 /* DeviceKeys.swift in Sources */,
+				12A5E6FFC9008FAA56F4C8BB /* Connection.swift in Sources */,
+				18860ADB52A5C66345373C67 /* PilotApp.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		9DBE43D56C38BBDF4A434C9C /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				E125CDC0854B914482C946DA /* DeviceKeys.swift in Sources */,
+				A063027D006551A65BE6C994 /* Connection.swift in Sources */,
+				2B3270561E70D9697DA7FF0B /* PilotApp.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		1AE5363CADAB2E98E86CFE76 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			name = "Mail Pilot Watch";
+			target = 7951D9DBB8FB44B8FEE8FE75 /* Mail Pilot Watch */;
+			targetProxy = 33DD23C30F32AB67B337431E /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		04D83D0CEE725362F6C3D831 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PILOT_BUNDLE_ID = org.example.agenthub.pilot;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		46365B383DD298FB450A21E8 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 14A27FF54252F12A6CAE69C8 /* Signing.xcconfig */;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 9;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "Agent Hub Pilot";
+				INFOPLIST_FILE = "Phone-Info.plist";
+				INFOPLIST_PREPROCESS = YES;
+				INFOPLIST_PREPROCESSOR_DEFINITIONS = "$(inherited) $(PILOT_TLS_DEFINE)";
+				CODE_SIGN_ENTITLEMENTS = Phone.entitlements;
+				INFOPLIST_KEY_NSFaceIDUsageDescription = "Sign the exact dummy-mail action you approve.";
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Reach the private dummy mailbox on your Mac.";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 0.1;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(PILOT_BUNDLE_ID)";
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		6835D29EF067B49E2EDBD787 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 14A27FF54252F12A6CAE69C8 /* Signing.xcconfig */;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 9;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "Agent Hub Pilot";
+				INFOPLIST_FILE = "Phone-Info.plist";
+				INFOPLIST_PREPROCESS = YES;
+				INFOPLIST_PREPROCESSOR_DEFINITIONS = "$(inherited) $(PILOT_TLS_DEFINE)";
+				CODE_SIGN_ENTITLEMENTS = Phone.entitlements;
+				INFOPLIST_KEY_NSFaceIDUsageDescription = "Sign the exact dummy-mail action you approve.";
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Reach the private dummy mailbox on your Mac.";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 0.1;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(PILOT_BUNDLE_ID)";
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		7C0FDE0517AF652A4C741FA6 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 14A27FF54252F12A6CAE69C8 /* Signing.xcconfig */;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 9;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "Agent Hub Pilot";
+				INFOPLIST_FILE = "Phone-Info.plist";
+				INFOPLIST_PREPROCESS = YES;
+				INFOPLIST_PREPROCESSOR_DEFINITIONS = "$(inherited) $(PILOT_TLS_DEFINE)";
+				INFOPLIST_KEY_WKApplication = YES;
+				INFOPLIST_KEY_WKCompanionAppBundleIdentifier = "$(PILOT_BUNDLE_ID)";
+				MARKETING_VERSION = 0.1;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(PILOT_BUNDLE_ID).watchkitapp";
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 4;
+				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = Debug;
+		};
+		8CFE6AA3CCE3B5697F5EE248 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PILOT_BUNDLE_ID = org.example.agenthub.pilot;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		993DD849A3A2916AA354EA86 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 14A27FF54252F12A6CAE69C8 /* Signing.xcconfig */;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 9;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "Agent Hub Pilot";
+				INFOPLIST_FILE = "Phone-Info.plist";
+				INFOPLIST_PREPROCESS = YES;
+				INFOPLIST_PREPROCESSOR_DEFINITIONS = "$(inherited) $(PILOT_TLS_DEFINE)";
+				INFOPLIST_KEY_WKApplication = YES;
+				INFOPLIST_KEY_WKCompanionAppBundleIdentifier = "$(PILOT_BUNDLE_ID)";
+				MARKETING_VERSION = 0.1;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(PILOT_BUNDLE_ID).watchkitapp";
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 4;
+				VALIDATE_PRODUCT = YES;
+				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		79E46F6E3D828C492985EA50 /* Build configuration list for PBXNativeTarget "Mail Pilot" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				6835D29EF067B49E2EDBD787 /* Release */,
+				46365B383DD298FB450A21E8 /* Debug */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		C37F327DEB916854744D47D8 /* Build configuration list for PBXProject "Pilot" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				8CFE6AA3CCE3B5697F5EE248 /* Debug */,
+				04D83D0CEE725362F6C3D831 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		C828229BC93E0643B91ACB82 /* Build configuration list for PBXNativeTarget "Mail Pilot Watch" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				993DD849A3A2916AA354EA86 /* Release */,
+				7C0FDE0517AF652A4C741FA6 /* Debug */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = BC5BD66875642E6F5ADD562C /* Project object */;
+}

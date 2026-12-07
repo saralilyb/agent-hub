@@ -9,6 +9,10 @@ Usage:
     hub.py serve      [--config FILE]   run the hub
     hub.py check      [--config FILE]   validate the config, show agents
     hub.py reload     [--config FILE]   reload [agents]/[groups] (SIGHUP)
+    hub.py devices list|revoke [ROLE] [--config FILE]
+                                        manage approval device enrollment
+    hub.py grants list|revoke [AGENT [GRANT_ID]] [--config FILE]
+    hub.py agents cutoff AGENT [--config FILE]
     hub.py authorize  UPSTREAM [--config FILE]
                                         one-time OAuth sign-in (browser)
     hub.py tools      [UPSTREAM] [--config FILE]
@@ -45,6 +49,7 @@ import html  # noqa: E402
 import ipaddress  # noqa: E402
 import json  # noqa: E402
 import logging  # noqa: E402
+import math  # noqa: E402
 import re  # noqa: E402
 import signal  # noqa: E402
 import subprocess  # noqa: E402
@@ -54,6 +59,7 @@ import time  # noqa: E402
 import tomllib  # noqa: E402
 import traceback  # noqa: E402
 from contextlib import asynccontextmanager  # noqa: E402
+from dataclasses import dataclass  # noqa: E402
 from pathlib import Path  # noqa: E402
 from urllib.parse import quote, urlsplit  # noqa: E402
 
@@ -79,7 +85,21 @@ from key_value.aio.wrappers.encryption import (  # noqa: E402
     FernetEncryptionWrapper,
 )
 from mcp.types import ToolAnnotations  # noqa: E402
-from starlette.responses import HTMLResponse, Response  # noqa: E402
+from starlette.responses import HTMLResponse, JSONResponse, Response  # noqa: E402
+
+import mail_approvals  # noqa: E402
+from apns import DEFAULT_KEY_READER  # noqa: E402
+from approvals import (  # noqa: E402
+    REQUEST_ACCESS_TOOL,
+    DispatchAborted,
+    check_argument_size,
+)
+from pilot_devices import (  # noqa: E402
+    CONTROL_TOKEN,
+    DEVICE_ROLES,
+    control_token,
+    device_command,
+)
 
 DENIED = "tool not available"
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -88,15 +108,17 @@ BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{16,}")
 MIN_TOKEN_LENGTH = 32
 EXPIRY_WARNING_DAYS = 14
 
-TOP_KEYS = {"hub", "upstreams", "groups", "agents"}
+TOP_KEYS = {"hub", "upstreams", "groups", "agents", "approvals"}
 HUB_KEYS = {
     "name", "host", "port", "path", "state_dir", "audit_log",
     "audit_max_bytes", "audit_backups", "oauth_key", "oauth_dir", "status",
+    "external_url",
 }
 STATUS_KEYS = {"user", "password"}
 UPSTREAM_KEYS = {"url", "headers", "auth", "callback_port", "scopes"}
 GROUP_KEYS = {"allow", "groups", "access"}
-AGENT_KEYS = {"token_sha256", "groups", "allow", "expires", "read_only"}
+AGENT_KEYS = {"token_sha256", "groups", "allow", "expires", "read_only",
+              "requestable_groups", "disabled"}
 
 log = logging.getLogger("agent-hub")
 
@@ -215,7 +237,7 @@ def _resolve_path(value, base):
     return path if path.is_absolute() else Path(base) / path
 
 
-def resolve_paths(config, base):
+def resolve_paths(config, base, *, control_only=False):
     """Fill [hub] defaults and make its paths absolute.
 
     Relative paths are relative to BASE, the config file's directory. The
@@ -225,28 +247,36 @@ def resolve_paths(config, base):
     hub = config.setdefault("hub", {})
     if not isinstance(hub, dict):
         raise ValueError("[hub] must be a table")
-    for key in ("state_dir", "audit_log", "oauth_dir"):
-        if key in hub and not isinstance(hub[key], str):
-            raise ValueError(f"[hub] {key} must be a string")
-    hub.setdefault("name", "agent-hub")
-    hub.setdefault("host", "127.0.0.1")
-    hub.setdefault("port", 18797)
-    hub.setdefault("path", "/mcp")
+    if "state_dir" in hub and not isinstance(hub["state_dir"], str):
+        raise ValueError("[hub] state_dir must be a string")
     state = hub.get("state_dir")
     state = _resolve_path(state, base) if state else default_state_dir()
     hub["state_dir"] = str(state)
-    hub["audit_log"] = str(
-        _resolve_path(hub.get("audit_log", state / "audit.jsonl"), base))
-    hub["oauth_dir"] = str(
-        _resolve_path(hub.get("oauth_dir", state / "oauth"), base))
+    if not control_only:
+        for key in ("audit_log", "oauth_dir"):
+            if key in hub and not isinstance(hub[key], str):
+                raise ValueError(f"[hub] {key} must be a string")
+        hub.setdefault("name", "agent-hub")
+        hub.setdefault("host", "127.0.0.1")
+        hub.setdefault("port", 18797)
+        hub.setdefault("path", "/mcp")
+        hub["audit_log"] = str(
+            _resolve_path(hub.get("audit_log", state / "audit.jsonl"), base))
+        hub["oauth_dir"] = str(
+            _resolve_path(hub.get("oauth_dir", state / "oauth"), base))
+    approvals = config.get("approvals")
+    if isinstance(approvals, dict) and isinstance(
+            directory := approvals.get("device_dir"), str) and directory:
+        approvals["device_dir"] = str(_resolve_path(directory, base))
     return config
 
 
-def load_config(path):
+def load_config(path, *, control_only=False):
     path = Path(path).expanduser()
     with path.open("rb") as f:
         config = tomllib.load(f)
-    return resolve_paths(config, path.resolve().parent)
+    return resolve_paths(config, path.resolve().parent,
+                         control_only=control_only)
 
 
 _SECRETS: dict[str, str] = {}
@@ -350,6 +380,8 @@ def _check_keys(owner, spec, allowed):
 
 def _check_tool_names(owner, tools, upstreams):
     for tool in tools:
+        if tool == REQUEST_ACCESS_TOOL:
+            raise ValueError(f"{owner} uses reserved tool {tool!r}")
         if "_" not in tool:
             raise ValueError(
                 f"{owner} allow entry {tool!r} must be prefixed with "
@@ -367,6 +399,8 @@ def _validate_upstreams(config):
     upstreams = config.get("upstreams", {})
     for name, spec in upstreams.items():
         owner = f"upstream {name!r}"
+        if name == REQUEST_ACCESS_TOOL.partition("_")[0]:
+            raise ValueError(f"{owner} is reserved for {REQUEST_ACCESS_TOOL}")
         if "_" in name:
             raise ValueError(f"upstream name {name!r} must not contain '_'")
         _check_keys(owner, spec, UPSTREAM_KEYS)
@@ -393,6 +427,8 @@ def _validate_groups(config):
     upstreams = config.get("upstreams", {})
     for gname, spec in groups.items():
         owner = f"group {gname!r}"
+        if gname == REQUEST_ACCESS_TOOL:
+            raise ValueError(f"{owner} is reserved")
         _check_keys(owner, spec, GROUP_KEYS)
         access = spec.get("access")
         if access not in (None, "read"):
@@ -410,10 +446,14 @@ def _validate_groups(config):
 def _validate_agents(config):
     agents = config.get("agents", {})
     upstreams = config.get("upstreams", {})
+    groups = config.get("groups", {})
     reads = read_tools(config)
     seen_hashes: dict[str, str] = {}
     for agent, spec in agents.items():
         owner = f"agent {agent!r}"
+        if not CONTROL_TOKEN.fullmatch(agent):
+            raise ValueError(f"{owner} name must use only ASCII letters, "
+                             "digits, dots, underscores, or hyphens")
         _check_keys(owner, spec, AGENT_KEYS)
         hashes = token_hashes(spec)
         if not hashes:
@@ -437,9 +477,14 @@ def _validate_agents(config):
                 f"{owner} expires must be a TOML date such as "
                 "2027-01-31, not a string"
             ) from exc
-        if not isinstance(spec.get("read_only", False), bool):
-            raise ValueError(f"{owner} read_only must be true or false")
-        groups = config.get("groups", {})
+        for key in ("read_only", "disabled"):
+            if not isinstance(spec.get(key, False), bool):
+                raise ValueError(f"{owner} {key} must be true or false")
+        requestable = spec.get("requestable_groups", [])
+        for name in requestable:
+            if name not in groups:
+                raise ValueError(f"{owner} requestable_groups: "
+                                 f"unknown group {name!r}")
         tools = (
             expand_groups(groups, spec.get("groups", []))
             | set(spec.get("allow", []))
@@ -451,6 +496,11 @@ def _validate_agents(config):
                 raise ValueError(
                     f"read-only {owner} allows tools outside every read "
                     f"group: {', '.join(extra)}"
+                )
+            if extra := sorted(expand_groups(groups, requestable) - reads):
+                raise ValueError(
+                    f"read-only {owner} requestable_groups expands to tools "
+                    f"outside every read group: {', '.join(extra)}"
                 )
 
 
@@ -473,7 +523,7 @@ def _validate_shapes(config):
     hub = config.get("hub", {})
     _check_keys("[hub]", hub, HUB_KEYS)
     for key in ("name", "host", "path", "audit_log", "state_dir",
-                "oauth_dir", "oauth_key"):
+                "oauth_dir", "oauth_key", "external_url"):
         if key in hub and not isinstance(hub[key], str):
             raise ValueError(f"[hub] {key} must be a string")
     for key in ("port", "audit_max_bytes", "audit_backups"):
@@ -485,6 +535,8 @@ def _validate_shapes(config):
         raise ValueError("[hub] port must be between 1 and 65535")
     if "path" in hub and not hub["path"].startswith("/"):
         raise ValueError("[hub] path must start with /")
+    if "external_url" in hub:
+        external_origin(hub["external_url"])
     if "status" in hub:
         status = hub["status"]
         _check_keys("[hub.status]", status, STATUS_KEYS)
@@ -504,6 +556,9 @@ def _validate_shapes(config):
                 value = spec["token_sha256"]
                 if not isinstance(value, str):
                     _check_string_list(owner, "token_sha256", value)
+            if kind == "agents" and "requestable_groups" in spec:
+                _check_string_list(owner, "requestable_groups",
+                                   spec["requestable_groups"])
 
 
 def secret_literals(config):
@@ -534,6 +589,57 @@ def validate_config(config):
     _validate_upstreams(config)
     _validate_groups(config)
     _validate_agents(config)
+    if "approvals" in config:
+        approval = config["approvals"]
+        _check_keys("[approvals]", approval,
+                    {"host", "port", "device_dir", "key_reader", "agents",
+                     "tls", "external_url"})
+        gated = mail_approvals.gated_tools(config["upstreams"])
+        if not gated and not any(spec.get("requestable_groups")
+                                 for spec in config["agents"].values()):
+            raise ValueError("[approvals] needs a gated upstream "
+                             "(fastmail, todoist, or logseq)")
+        for key in ("host", "device_dir"):
+            if not isinstance(approval.get(key), str) or not approval[key]:
+                raise ValueError(f"[approvals] needs {key}")
+        try:
+            host = ipaddress.ip_address(approval["host"])
+        except ValueError:
+            raise ValueError("[approvals] host must be an IP address") from None
+        tls = approval.get("tls", True)
+        if not isinstance(tls, bool):
+            raise ValueError("[approvals] tls must be true or false")
+        if not tls and not host.is_loopback:
+            raise ValueError("[approvals] tls = false requires a loopback IP")
+        if host.is_unspecified:
+            raise ValueError("[approvals] must bind a specific interface")
+        if "external_url" in approval:
+            external_origin(approval["external_url"], section="approvals")
+        port = approval.get("port")
+        if (type(port) is not int or not 0 < port < 65536
+                or port == config["hub"].get("port", 18797)):
+            raise ValueError("[approvals] needs a separate TCP port")
+        reader = approval.get("key_reader", DEFAULT_KEY_READER)
+        if not isinstance(reader, str) or not Path(reader).is_absolute():
+            raise ValueError("[approvals] key_reader must be an absolute path")
+        if "agents" in approval:
+            agents = approval["agents"]
+            _check_string_list("[approvals]", "agents", agents)
+            if len(agents) != len(set(agents)):
+                raise ValueError("[approvals] needs distinct agents")
+            holders = set()
+            for name, spec in config["agents"].items():
+                requestable = expand_groups(config["groups"],
+                                           spec.get("requestable_groups", []))
+                if tools := sorted(gated & (agent_allow(config, spec)
+                                            | requestable)):
+                    if name not in agents:
+                        raise ValueError(
+                            f"agent {name!r} needs approval for "
+                            + ", ".join(tools))
+                    holders.add(name)
+            if extra := sorted(set(agents) - holders):
+                raise ValueError(f"agent {extra[0]!r} has no gated tools")
 
 
 def is_loopback(host):
@@ -543,6 +649,59 @@ def is_loopback(host):
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def external_origin(url, *, section="hub"):
+    """The HTTPS origin of a listener outside this host.
+
+    It must be https://HOST or https://HOST:PORT, with nothing after it.
+    """
+    if not isinstance(url, str):
+        raise ValueError(f"[{section}] external_url must be a string")
+    problem = f"[{section}] external_url must be https://HOST[:PORT]"
+    if section == "approvals" and not re.fullmatch(
+        r"https://(?:[a-z0-9._-]+|\[[0-9a-f:.]+\])(?::[0-9]+)?",
+        url, flags=re.IGNORECASE | re.ASCII,
+    ):
+        raise ValueError(problem)
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError(problem) from exc
+    if (
+        parts.scheme != "https" or not parts.hostname
+        or parts.username is not None or parts.password is not None
+        or parts.path not in ("", "/") or parts.query or parts.fragment
+    ):
+        raise ValueError(problem)
+    host = parts.hostname
+    if ":" in host:
+        host = f"[{host}]"
+    return f"https://{host}" + (f":{port}" if port not in (None, 443) else "")
+
+
+def host_guard(config):
+    """Host and Origin checks for every route of the HTTP app.
+
+    A request must name the hub by a loopback address, the address it binds
+    to, or the host of [hub] external_url; anything else gets 421
+    Misdirected Request, which defeats DNS rebinding. The port in Host is
+    not compared. A browser's Origin, when sent, must be the request's own
+    origin or external_url's, else 403. This is fastmcp's guard in strict
+    mode.
+    """
+    hosts, origins = [], []
+    url = config["hub"].get("external_url")
+    if url:
+        origin = external_origin(url)
+        hosts.append(urlsplit(origin).hostname)
+        origins.append(origin)
+    return {
+        "host_origin_protection": True,
+        "allowed_hosts": hosts,
+        "allowed_origins": origins,
+    }
 
 
 # -- Audit and health -------------------------------------------------------
@@ -562,15 +721,44 @@ class Audit:
         self._seed_recent()
 
     def _seed_recent(self):
-        if not self.path.exists():
-            return
-        with self.path.open() as f:
-            lines = collections.deque(f, maxlen=self._recent.maxlen)
-        for line in lines:
+        self._recent.extend(self.read_tail(self._recent.maxlen))
+
+    def read_tail(self, max_lines=2000, max_bytes=512 * 1024):
+        """Read a bounded window of audit records in write order."""
+        lines = []
+        with self._lock:
+            for index in range(max(0, self._backups) + 1):
+                if max_bytes <= 0 or len(lines) >= max_lines:
+                    break
+                path = self.path if index == 0 else Path(f"{self.path}.{index}")
+                try:
+                    with path.open("rb") as stream:
+                        size = stream.seek(0, os.SEEK_END)
+                        start = max(0, size - max_bytes)
+                        partial = False
+                        if start:
+                            stream.seek(start - 1)
+                            partial = stream.read(1) != b"\n"
+                        else:
+                            stream.seek(0)
+                        data = stream.read(size - start)
+                except OSError:
+                    break
+                max_bytes -= len(data)
+                if partial:
+                    _, _, data = data.partition(b"\n")
+                lines.extend(
+                    reversed(data.splitlines()[-(max_lines - len(lines)):])
+                )
+        events = []
+        for line in reversed(lines):
             try:
-                self._recent.append(json.loads(line))
-            except json.JSONDecodeError:
+                event = json.loads(line)
+            except (ValueError, RecursionError):
                 continue
+            if isinstance(event, dict):
+                events.append(event)
+        return events
 
     def _rotate_locked(self):
         if self._max_bytes <= 0 or not self.path.exists():
@@ -584,7 +772,8 @@ class Audit:
                 os.replace(src, dst)
 
     def write(self, **fields):
-        fields["ts"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        fields["ts"] = dt.datetime.now().astimezone().isoformat(
+            timespec="milliseconds")
         line = json.dumps(fields, sort_keys=True) + "\n"
         with self._lock:
             self._rotate_locked()
@@ -609,6 +798,7 @@ class HubTokens(TokenVerifier):
         super().__init__()
         self.audit = audit
         self.clock = clock
+        self.cutoff_agents: set[str] = set()
         self.by_hash: dict[str, str] = {}
         self.expires: dict[str, float | None] = {}
         self._expired_logged: dict[str, float] = {}
@@ -618,6 +808,7 @@ class HubTokens(TokenVerifier):
         self.by_hash = {
             digest: name
             for name, spec in agents.items()
+            if not spec.get("disabled", False)
             for digest in token_hashes(spec)
         }
         self.expires = {
@@ -641,7 +832,7 @@ class HubTokens(TokenVerifier):
         for known, name in self.by_hash.items():
             if hmac.compare_digest(digest, known):
                 agent = name
-        if agent is None:
+        if agent is None or agent in self.cutoff_agents:
             return None
         now = self.clock()
         expires = self.expires.get(agent)
@@ -678,6 +869,18 @@ class Health:
 # -- Policy -----------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class Grant:
+    grant_id: str
+    agent: str
+    group: str
+    tools: frozenset[str]
+    created_at: float
+    expires_at: float
+    device: str
+    reason: str
+
+
 class Policy(Middleware):
     """Deny by default. Exact tool names only.
 
@@ -686,22 +889,168 @@ class Policy(Middleware):
     with access = "read" contains it.
     """
 
-    def __init__(self, allow_map, reads, audit, health):
-        self.allow = {n: set(tools) for n, tools in allow_map.items()}
-        self.reads = set(reads)
+    def __init__(self, allow_map, reads, audit, health, approvals=None,
+                 tokens=None, *, agents=None, groups=None, clock=time.time):
+        self.approvals = approvals
+        self.tokens = tokens
         self.audit = audit
         self.health = health
+        self.clock = clock
+        self._grants: dict[str, Grant] = {}
+        self.cutoff_agents = tokens.cutoff_agents if tokens else set()
+        self.update(allow_map, reads, agents=agents, groups=groups)
 
-    def update(self, allow_map, reads):
+    def update(self, allow_map, reads, *, agents=None, groups=None):
         self.allow = {n: set(tools) for n, tools in allow_map.items()}
         self.reads = set(reads)
+        self.read_only_agents = {
+            agent for agent, spec in (agents or {}).items()
+            if spec.get("read_only", False)
+        }
+        self.disabled_agents = {
+            agent for agent, spec in (agents or {}).items()
+            if spec.get("disabled", False)
+        }
+        self.requestable = {
+            agent: frozenset(spec.get("requestable_groups", []))
+            for agent, spec in (agents or {}).items()
+        }
+        self.group_tools = {
+            name: frozenset(expand_groups(groups, [name]))
+            for name in set().union(*self.requestable.values())
+        }
+        self._grants.clear()
+        self.cutoff_agents.clear()
 
     def agent(self):
         token = get_access_token()
         return token.client_id if token else None
 
+    def agent_enabled(self, agent):
+        if (agent not in self.allow or agent in self.disabled_agents
+                or agent in self.cutoff_agents):
+            return False
+        if self.tokens is not None:
+            expires = self.tokens.expires.get(agent)
+            if expires is not None and self.tokens.clock() >= expires:
+                return False
+        return True
+
+    def _active_grants(self, now):
+        for grant_id, grant in list(self._grants.items()):
+            if grant.expires_at <= now:
+                del self._grants[grant_id]
+        return self._grants.values()
+
+    def active_grants(self):
+        now = self.clock()
+        return [
+            {"grant_id": grant.grant_id, "agent": grant.agent,
+             "group": grant.group, "device": grant.device,
+             "expires_at": grant.expires_at,
+             "remaining_seconds": math.ceil(grant.expires_at - now),
+             "tool_count": len(grant.tools)}
+            for grant in self._active_grants(now)
+        ]
+
+    def revoke_grants(self, agent, grant_id=None):
+        revoked = [grant for grant in self._active_grants(self.clock())
+                   if grant.agent == agent
+                   and grant_id in (None, grant.grant_id)]
+        for grant in revoked:
+            del self._grants[grant.grant_id]
+        for grant in revoked:
+            self.audit.write(method="grant", decision="revoked", agent=agent,
+                             grant_id=grant.grant_id, group=grant.group,
+                             device=grant.device)
+        return [grant.grant_id for grant in revoked]
+
+    def cutoff(self, agent):
+        if agent not in self.allow:
+            raise ValueError("unknown agent")
+        self.cutoff_agents.add(agent)
+        try:
+            self.revoke_grants(agent)
+        finally:
+            if self.approvals is not None:
+                self.approvals.cancel(self.audit, agent)
+        self.audit.write(method="agent", decision="cutoff", agent=agent)
+
+    def access_for(self, agent, tool):
+        """Return authorization and the grant used, if any."""
+        if not self.agent_enabled(agent):
+            return False, None
+        if tool == REQUEST_ACCESS_TOOL:
+            return (self.approvals is not None
+                    and bool(self.requestable.get(agent))), None
+        if tool in self.allow[agent]:
+            return True, None
+        for grant in self._active_grants(self.clock()):
+            if grant.agent == agent and tool in grant.tools:
+                return True, grant
+        return False, None
+
     def allowed(self, agent, tool):
-        return agent is not None and tool in self.allow.get(agent, set())
+        return self.access_for(agent, tool)[0]
+
+    def approval_allowed(self, agent, tool):
+        return self.allowed(agent, tool)
+
+    def upstream_allowed(self, agent, upstream):
+        if not self.agent_enabled(agent):
+            return False
+        prefix = f"{upstream}_"
+        if any(tool.startswith(prefix) for tool in self.allow[agent]):
+            return True
+        return any(
+            grant.agent == agent
+            and any(tool.startswith(prefix) for tool in grant.tools)
+            for grant in self._active_grants(self.clock())
+        )
+
+    def prepare_access_request(self, agent, arguments):
+        group = arguments.get("group")
+        if (not isinstance(group, str)
+                or group not in self.requestable[agent]):
+            raise ToolError(DENIED)
+        duration = arguments.get("duration_minutes", 15)
+        if type(duration) is not int or not 5 <= duration <= 60:
+            raise ToolError("duration_minutes must be an integer from 5 to 60")
+        reason = arguments.get("reason")
+        if not isinstance(reason, str) or not 0 < len(reason.strip()) <= 200:
+            raise ToolError("reason must contain 1 to 200 characters")
+        if arguments.keys() - {"group", "reason", "duration_minutes"}:
+            raise ToolError("Unexpected access request arguments")
+        tools = self.group_tools[group]
+        if tools <= self.allow[agent]:
+            raise ToolError("All tools in this group are already allowed")
+        fields = {"group": group, "duration_minutes": duration,
+                  "reason": reason.strip()}
+        review = {"action": "grant_access", "tools": sorted(tools), **fields}
+        check_argument_size(review)
+        return fields, review
+
+    def activate_grant(self, identifier, call, device):
+        agent = call["agent"]
+        fields = call["arguments"]
+        group = fields["group"]
+        if (not self.approval_allowed(agent, REQUEST_ACCESS_TOOL)
+                or group not in self.requestable[agent]):
+            raise DispatchAborted("Access request is no longer authorized")
+        tools = self.group_tools[group]
+        if sorted(tools) != call["review"].get("tools"):
+            raise DispatchAborted("Access request tools have changed")
+        if agent in self.read_only_agents and not (tools <= self.reads):
+            raise DispatchAborted("Read-only agent cannot activate write grant")
+        duration = fields["duration_minutes"]
+        now = self.clock()
+        self._active_grants(now)
+        grant = Grant(identifier, agent, group, tools, now,
+                      now + duration * 60, device, fields["reason"])
+        self.audit.write(method="grant", decision="granted", agent=agent,
+                         grant_id=identifier, group=group,
+                         duration_minutes=duration, device=device)
+        self._grants[identifier] = grant
 
     def annotate(self, tool):
         """Replace the upstream's safety hints with the hub's own.
@@ -730,6 +1079,10 @@ class Policy(Middleware):
 
     async def on_list_tools(self, context, call_next):
         agent = self.agent()
+        if not self.agent_enabled(agent):
+            self.audit.write(agent=agent, method="tools/list", decision="deny",
+                             visible=0, total=0)
+            return []
         tools = await call_next(context)
         visible = [
             self.annotate(t) for t in tools if self.allowed(agent, t.name)
@@ -743,11 +1096,43 @@ class Policy(Middleware):
     async def on_call_tool(self, context, call_next):
         agent = self.agent()
         tool = context.message.name
-        if not self.allowed(agent, tool):
+        allowed, grant = self.access_for(agent, tool)
+        if not allowed:
             self.audit.write(
                 agent=agent, method="tools/call", tool=tool, decision="deny",
             )
             raise ToolError(DENIED)
+        if tool == REQUEST_ACCESS_TOOL:
+            try:
+                arguments, review = self.prepare_access_request(
+                    agent, context.message.arguments or {},
+                )
+            except ToolError:
+                self.audit.write(agent=agent, tool=tool, method="tools/call",
+                                 decision="deny", error="InvalidAccessRequest")
+                raise
+            self.queue_approval(agent, tool, arguments, review, grant)
+        if self.approvals and self.approvals.requires(agent, tool):
+            arguments = context.message.arguments or {}
+            conditional = tool in self.approvals.conditional
+            if not conditional:
+                self.check_approval_cooldown(agent, tool)
+            baseline = self.allow
+            try:
+                check_argument_size(arguments)
+                required, review = await self.approvals.prepare(tool, arguments)
+                # The review and classification can race with a policy reload.
+                allowed, grant = self.access_for(agent, tool)
+                if self.allow is not baseline or not allowed:
+                    raise ToolError(DENIED)
+            except ToolError:
+                self.audit.write(agent=agent, tool=tool, method="tools/call",
+                                 decision="deny", error="ApprovalReviewFailed")
+                raise
+            if required:
+                if conditional:
+                    self.check_approval_cooldown(agent, tool)
+                self.queue_approval(agent, tool, arguments, review, grant)
         start = time.monotonic()
         error = None
         try:
@@ -764,7 +1149,37 @@ class Policy(Middleware):
                 agent=agent, method="tools/call", tool=tool,
                 decision="allow", error=error,
                 ms=round((time.monotonic() - start) * 1000),
+                **self.grant_audit_fields(grant),
             )
+
+    @staticmethod
+    def grant_audit_fields(grant):
+        if grant is None:
+            return {}
+        return {"grant_id": grant.grant_id, "grant_group": grant.group}
+
+    def queue_approval(self, agent, tool, arguments, review, grant):
+        try:
+            identifier = self.approvals.request(
+                self.audit, agent, tool, arguments, review=review,
+            )
+        except ToolError:
+            self.audit.write(agent=agent, tool=tool, method="tools/call",
+                             decision="deny", error="ApprovalQueueRejected")
+            raise
+        if grant is not None or tool == REQUEST_ACCESS_TOOL:
+            self.audit.write(agent=agent, tool=tool, method="tools/call",
+                             decision="pending", request_id=identifier,
+                             **self.grant_audit_fields(grant))
+        raise ToolError(f"Approval pending: {identifier}. Do not retry.")
+
+    def check_approval_cooldown(self, agent, tool):
+        try:
+            self.approvals.check_cooldown(agent, self.approvals.clock())
+        except ToolError:
+            self.audit.write(agent=agent, tool=tool, method="tools/call",
+                             decision="deny", error="ApprovalCooldown")
+            raise
 
     # Resources and prompts are off: list nothing, read nothing.
     async def on_list_resources(self, context, call_next):
@@ -943,16 +1358,16 @@ class SharedClient:
 class UpstreamGate(Middleware):
     """Per-upstream: skip unallowed agents, track health, reset OAuth."""
 
-    def __init__(self, name, allowed_agents, health, shared_client=None):
+    def __init__(self, name, upstream_allowed, health, shared_client=None):
         self.name = name
-        self.allowed_agents = allowed_agents
+        self.upstream_allowed = upstream_allowed
         self.health = health
         self.shared_client = shared_client
 
     async def on_list_tools(self, context, call_next):
         token = get_access_token()
         agent = token.client_id if token else None
-        if agent not in self.allowed_agents:
+        if not self.upstream_allowed(agent, self.name):
             return []
         try:
             tools = await call_next(context)
@@ -965,6 +1380,8 @@ class UpstreamGate(Middleware):
             # vanished from tools/list. Listing is idempotent: reconnect
             # (which refreshes the token) and retry once.
             await self.shared_client.reset()
+            if not self.upstream_allowed(agent, self.name):
+                return []
             try:
                 tools = await call_next(context)
             except Exception as exc2:
@@ -975,6 +1392,10 @@ class UpstreamGate(Middleware):
         return tools
 
     async def on_call_tool(self, context, call_next):
+        token = get_access_token()
+        # Internal approval review and dispatch use a server-side client.
+        if token and not self.upstream_allowed(token.client_id, self.name):
+            raise ToolError(DENIED)
         try:
             return await call_next(context)
         except ValidationError:
@@ -1031,7 +1452,7 @@ def upstream_proxy(name, spec, store, client_name="agent-hub"):
 # -- Status page ------------------------------------------------------------
 
 
-def status_route(hub, config, audit, health):
+def status_route(hub, config, policy):
     status = config["hub"].get("status", {})
     password = resolve_value(status["password"]) if status else None
     expected_user = status.get("user", "admin")
@@ -1052,13 +1473,121 @@ def status_route(hub, config, audit, health):
         return user_ok and pass_ok
 
     @hub.custom_route("/status", methods=["GET"])
-    async def page(request):
+    @hub.custom_route("/status/timeline.json", methods=["GET"])
+    async def status_page(request):
+        headers = {"Cache-Control": "no-store"}
         if not password or not authorized(request):
+            headers["WWW-Authenticate"] = 'Basic realm="agent-hub"'
             return Response(
-                "authentication required", status_code=401,
-                headers={"WWW-Authenticate": 'Basic realm="agent-hub"'},
+                "authentication required", status_code=401, headers=headers,
             )
-        return HTMLResponse(render_status(config, audit, health))
+        if request.url.path.endswith("/timeline.json"):
+            return JSONResponse(approval_status(
+                policy.audit, policy.approvals, policy), headers=headers)
+        return HTMLResponse(render_status(config, policy), headers=headers)
+
+
+def audit_timestamp(value):
+    if isinstance(value, str):
+        try:
+            stamp = dt.datetime.fromisoformat(value)
+            if stamp.tzinfo is not None:
+                return stamp
+        except ValueError:
+            pass
+    return None
+
+
+def elapsed_ms(start, end):
+    if start is not None and end is not None and start <= end:
+        return round((end - start).total_seconds() * 1000)
+    return None
+
+
+def approval_timeline(events):
+    by_request = {}
+    for event in events:
+        identifier = event.get("request_id")
+        if (event.get("method") in ("approval", "apns")
+                and isinstance(identifier, str) and identifier):
+            by_request.setdefault(identifier, []).append(event)
+    timeline = []
+    terminal = {"denied", "unauthorized", "expired", "cancelled", "aborted",
+                "succeeded", "unknown"}
+    states = terminal | {"pending", "approved", "dispatching"}
+    for identifier, request_events in by_request.items():
+        entry = dict.fromkeys(("agent", "tool", "call_sha256", "created_ts",
+                               "device", "apns", "decision_ms", "dispatch_ms",
+                               "total_ms"))
+        entry.update(request_id=identifier, state="incomplete")
+        created = None
+        for event in request_events:
+            decision = event.get("decision")
+            if not isinstance(decision, str):
+                continue
+            if event["method"] == "apns":
+                status = event.get("status")
+                entry["apns"] = (
+                    f"{decision} ({status})" if type(status) is int
+                    else decision
+                )
+                continue
+            for key in ("agent", "tool", "call_sha256"):
+                if isinstance(value := event.get(key), str):
+                    entry[key] = value[:12] if key == "call_sha256" else value
+            state = decision
+            if state not in states:
+                continue
+            entry["state"] = state
+            stamp = audit_timestamp(event.get("ts"))
+            if state == "pending" and created is None and stamp is not None:
+                created = stamp
+                entry["created_ts"] = event["ts"]
+            if state in ("approved", "denied", "unauthorized"):
+                device = event.get("device")
+                if device in DEVICE_ROLES:
+                    entry["device"] = device
+                entry["decision_ms"] = elapsed_ms(created, stamp)
+            if state in terminal:
+                entry["total_ms"] = elapsed_ms(created, stamp)
+            if state in ("succeeded", "unknown"):
+                ms = event.get("ms")
+                if type(ms) is int and ms >= 0:
+                    entry["dispatch_ms"] = ms
+        first_seen = audit_timestamp(request_events[0].get("ts"))
+        stamp = created or first_seen
+        timeline.append((stamp, entry))
+    # Reverse write order breaks ties in older logs with second precision.
+    timeline.reverse()
+    earliest = dt.datetime.min.replace(tzinfo=dt.UTC)
+    timeline.sort(key=lambda item: item[0] or earliest, reverse=True)
+    return [entry for _, entry in timeline[:100]]
+
+
+def approval_status(audit, approvals, policy=None):
+    pending = []
+    if approvals is not None:
+        now = approvals.clock()
+        approvals.expire(audit, now=now)
+        pending = [
+            {"request_id": identifier, "agent": item.agent, "tool": item.tool,
+             "age_seconds": max(0, int(now - item.created_at))}
+            for identifier, item in reversed(approvals.pending.items())
+        ]
+    timeline = approval_timeline(audit.read_tail())
+    return {"pending": pending, "timeline": timeline,
+            "active_grants": policy.active_grants() if policy else [],
+            "cutoff_agents": sorted(policy.cutoff_agents) if policy else [],
+            "disabled_agents": sorted(policy.disabled_agents) if policy else []}
+
+
+def approval_marks(config):
+    if "approvals" not in config:
+        return {}
+    return {
+        t: " (a*)" if t in mail_approvals.CONDITIONALLY_GATED else " (a)"
+        for t in mail_approvals.gated_tools(config["upstreams"])
+    }
 
 
 def _expiry_label(spec, now=None):
@@ -1074,12 +1603,38 @@ def _expiry_label(spec, now=None):
     return label
 
 
-def render_status(config, audit, health):
-    e = html.escape
+def render_status(config, policy):
+    def e(value):
+        return html.escape(str(value)) if value is not None else ""
+
+    def approval_rows(items, keys):
+        rows = []
+        for item in items:
+            identifier = item["request_id"]
+            cells = "".join(f"<td>{e(item[key])}</td>" for key in keys)
+            rows.append(f'<tr><td title="{e(identifier)}">'
+                        f'{e(identifier[:8])}</td>{cells}</tr>')
+        return "".join(rows)
+
+    status = approval_status(policy.audit, policy.approvals, policy)
+    pending = approval_rows(status["pending"], ("agent", "tool", "age_seconds"))
+    timeline = approval_rows(status["timeline"], (
+        "created_ts", "agent", "tool", "state", "device", "apns",
+        "decision_ms", "dispatch_ms", "total_ms", "call_sha256",
+    ))
+    grants = "".join(
+        "<tr>" + "".join(f"<td>{e(value)}</td>" for value in (
+            grant["grant_id"], grant["agent"], grant["group"], grant["device"],
+            dt.datetime.fromtimestamp(grant["expires_at"], dt.UTC).isoformat(),
+            grant["remaining_seconds"], grant["tool_count"],
+        )) + "</tr>"
+        for grant in status["active_grants"]
+    )
     reads = read_tools(config)
+    marks = approval_marks(config)
     rows = []
     for name, spec in config["upstreams"].items():
-        state = health.state.get(name, {})
+        state = policy.health.state.get(name, {})
         rows.append(
             f"<tr><td>{e(name)}</td><td>{e(spec.get('auth', 'header'))}</td>"
             f"<td>{e(state.get('ok') or '-')}</td>"
@@ -1088,20 +1643,24 @@ def render_status(config, audit, health):
     agents = []
     for name, spec in config["agents"].items():
         tools = ", ".join(
-            e(t) + ("" if t in reads else " (w)")
+            e(t + marks.get(t, "") + ("" if t in reads else " (w)"))
             for t in sorted(agent_allow(config, spec))
         )
         groups = spec.get("groups", [])
         label = e(name)
         if groups:
             label += f"<br><small>({e(', '.join(groups))})</small>"
-        mode = "read-only" if spec.get("read_only") else "-"
+        modes = [label for label, enabled in (
+            ("read-only", spec.get("read_only")),
+            ("disabled", name in policy.disabled_agents),
+            ("cut off", name in policy.cutoff_agents),
+        ) if enabled]
         agents.append(
             f"<tr><td>{label}</td><td>{e(_expiry_label(spec))}</td>"
-            f"<td>{mode}</td><td>{tools}</td></tr>"
+            f"<td>{', '.join(modes) or '-'}</td><td>{tools}</td></tr>"
         )
     events = []
-    for ev in audit.tail(100):
+    for ev in policy.audit.tail(100):
         events.append(
             f"<tr><td>{e(ev.get('ts', ''))}</td>"
             f"<td>{e(str(ev.get('agent')))}</td>"
@@ -1122,13 +1681,25 @@ vertical-align:top}}
 </style>
 <h1>{title}</h1>
 <p>Read-only. Policy lives in the hub's config file. Upstream health covers
-this process since it started. (w) marks a tool outside every read group.</p>
+this process since it started. (w) marks a tool outside every read group.
+(a) requires device approval. (a*) requires it conditionally.</p>
 <h2>Upstreams</h2>
 <table><tr><th>name</th><th>auth</th><th>last ok</th><th>last error</th></tr>
 {''.join(rows)}</table>
 <h2>Agents</h2>
-<table><tr><th>agent</th><th>expires</th><th>mode</th><th>allowed tools</th>
+<table><tr><th>agent</th><th>expires</th><th>mode</th><th>baseline tools</th>
 </tr>{''.join(agents)}</table>
+<h2>Active Temporary Grants</h2>
+<table><tr><th>grant</th><th>agent</th><th>group</th><th>device</th>
+<th>expires (UTC)</th><th>remaining (s)</th><th>tools</th></tr>{grants}</table>
+<h2>Pending Approvals</h2>
+<table><tr><th>request</th><th>agent</th><th>tool</th><th>age (s)</th></tr>
+{pending}</table>
+<h2>Approval Timeline</h2>
+<table><tr><th>request</th><th>created</th><th>agent</th><th>tool</th>
+<th>state</th><th>device</th><th>APNs</th><th>decision (ms)</th>
+<th>dispatch (ms)</th><th>total (ms)</th><th>call hash</th></tr>
+{timeline}</table>
 <h2>Last 100 events</h2>
 <table><tr><th>time</th><th>agent</th><th>method</th><th>tool</th>
 <th>decision</th><th>error</th><th>ms</th></tr>{''.join(events)}</table>
@@ -1138,19 +1709,7 @@ this process since it started. (w) marks a tool outside every read group.</p>
 # -- Assembly ---------------------------------------------------------------
 
 
-def _allowed_agents_by_upstream(upstreams, allow_map):
-    result = {}
-    for name in upstreams:
-        prefix = f"{name}_"
-        result[name] = {
-            agent
-            for agent, tools in allow_map.items()
-            if any(t.startswith(prefix) for t in tools)
-        }
-    return result
-
-
-def build(config, *, config_path=None):
+def build(config, *, config_path=None, approvals=None):
     REDACTOR.install()
     resolve_paths(config, Path.cwd())
     validate_config(config)
@@ -1167,9 +1726,9 @@ def build(config, *, config_path=None):
         s.get("auth") == "oauth" for s in config["upstreams"].values())
     store = token_store(config) if needs_store else None
     tokens = HubTokens(agents, audit)
-    policy = Policy(allow_map, read_tools(config), audit, health)
+    policy = Policy(allow_map, read_tools(config), audit, health, approvals,
+                    tokens, agents=agents, groups=config["groups"])
     shared_clients: list[SharedClient] = []
-    gates: dict[str, UpstreamGate] = {}
 
     def reload_policy():
         if not config_path:
@@ -1177,6 +1736,8 @@ def build(config, *, config_path=None):
         try:
             new_cfg = load_config(config_path)
             validate_config(new_cfg)
+            if new_cfg.get("approvals") != config.get("approvals"):
+                raise ValueError("changing approvals requires a hub restart")
         except (OSError, tomllib.TOMLDecodeError, ValueError) as exc:
             log.error("policy reload failed (keeping current policy): %s", exc)
             audit.write(
@@ -1192,11 +1753,18 @@ def build(config, *, config_path=None):
                 )
         new_agents = new_cfg.get("agents", {})
         new_allow = {a: agent_allow(new_cfg, s) for a, s in new_agents.items()}
+        if policy.approvals is not None:
+            policy.approvals.cancel(audit)
+        for grant in policy.active_grants():
+            audit.write(method="grant", decision="revoked",
+                        agent=grant["agent"], grant_id=grant["grant_id"],
+                        group=grant["group"], device=grant["device"],
+                        reason="reload")
+        for agent in sorted(policy.cutoff_agents):
+            audit.write(method="agent", decision="cutoff_cleared", agent=agent)
         tokens.update(new_agents)
-        policy.update(new_allow, read_tools(new_cfg))
-        by_up = _allowed_agents_by_upstream(gates, new_allow)
-        for name, gate in gates.items():
-            gate.allowed_agents = by_up[name]
+        policy.update(new_allow, read_tools(new_cfg), agents=new_agents,
+                      groups=new_cfg["groups"])
         config["agents"] = new_agents
         config["groups"] = new_cfg.get("groups", {})
         audit.write(
@@ -1233,17 +1801,28 @@ def build(config, *, config_path=None):
         mask_error_details=True,
         lifespan=lifespan,
     )
-    by_up = _allowed_agents_by_upstream(config["upstreams"], allow_map)
+    proxies = {}
     for name, spec in config["upstreams"].items():
         proxy, shared = upstream_proxy(name, spec, store, hub_cfg["name"])
+        proxies[name] = proxy
         if shared is not None:
             shared_clients.append(shared)
-        gate = UpstreamGate(name, by_up[name], health, shared)
-        gates[name] = gate
+        gate = UpstreamGate(name, policy.upstream_allowed, health, shared)
         proxy.add_middleware(gate)
         hub.mount(proxy, namespace=name)
+    if "approvals" in config:
+        policy.approvals = mail_approvals.MailApprovals(proxies)
+    if policy.approvals is not None:
+        policy.approvals.dispatch_access = policy.activate_grant
+
+        @hub.tool(name=REQUEST_ACCESS_TOOL)
+        def request_access(group: str, reason: str, duration_minutes: int = 15):
+            """Request device approval for temporary access to a tool group."""
+            # Policy handles raw arguments before FastMCP can coerce them.
+            raise ToolError(DENIED)
+
     hub.add_middleware(policy)
-    status_route(hub, config, audit, health)
+    status_route(hub, config, policy)
     hub.reload_policy = reload_policy
     return hub
 
@@ -1305,17 +1884,33 @@ def serve(config, config_path):
             "clear text unless TLS terminates in front of the hub", h["host"],
         )
     pid_file, pid_fd = _claim_pid_file(config)
+    previous_term_handler = None
     try:
-        hub.run(
-            transport="http", host=h["host"], port=h["port"], path=h["path"],
-            show_banner=False,
-        )
+        options = dict(host=h["host"], port=h["port"], path=h["path"],
+                       show_banner=False, **host_guard(config))
+        if "approvals" in config:
+            # Uvicorn re-raises SIGTERM after stopping MCP. Let the outer
+            # context close the other listeners before the process exits.
+            if (threading.current_thread() is threading.main_thread()
+                    and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL):
+                def exit_on_term(signum, _frame):
+                    raise SystemExit(128 + signum)
+
+                previous_term_handler = signal.signal(
+                    signal.SIGTERM, exit_on_term)
+            policy = next(m for m in hub.middleware if isinstance(m, Policy))
+            asyncio.run(mail_approvals.serve(
+                hub, options, config["approvals"], policy))
+        else:
+            hub.run(transport="http", **options)
     finally:
         try:
             pid_file.unlink()
         except OSError:
             pass
         os.close(pid_fd)
+        if previous_term_handler is not None:
+            signal.signal(signal.SIGTERM, previous_term_handler)
 
 
 def check(config, *, now=None):
@@ -1325,11 +1920,18 @@ def check(config, *, now=None):
         print(f"invalid: {exc}", file=sys.stderr)
         return 1
     status = 0
+    marks = approval_marks(config)
     for name, spec in config.get("agents", {}).items():
         label = _expiry_label(spec, now)
         tools = agent_allow(config, spec)
         mode = " read-only" if spec.get("read_only") else ""
+        if spec.get("disabled"):
+            mode += " [disabled]"
         print(f"{name}: {len(tools)} tools{mode}, expires {label}")
+        if requestable := spec.get("requestable_groups"):
+            print("  requestable_groups: " + ", ".join(requestable))
+        if gated := sorted(tools & marks.keys()):
+            print("  " + ", ".join(t + marks[t] for t in gated))
         if "(expired)" in label:
             status = 1
     for where in secret_literals(config):
@@ -1347,7 +1949,7 @@ def reload_running(config, *, timeout=5.0):
         print(f"reload: no running hub holds {pid_file}", file=sys.stderr)
         return 1
     command = subprocess.run(
-        ["ps", "-p", str(pid), "-o", "command="],
+        ["/bin/ps", "-p", str(pid), "-o", "command="],
         capture_output=True, text=True, check=False,
     ).stdout
     if "hub.py" not in command or "serve" not in command:
@@ -1512,19 +2114,35 @@ def _parser():
         prog="hub.py",
         description="One MCP endpoint for several agents.",
     )
-    sub = parser.add_subparsers(dest="command", required=True)
 
     def with_config(p):
         p.add_argument(
-            "--config", type=Path, default=None,
+            "--config", type=Path, default=argparse.SUPPRESS,
             help="config file (default: $AGENT_HUB_CONFIG or "
             "~/.config/agent-hub/hub.toml)",
         )
         return p
 
+    with_config(parser)
+    sub = parser.add_subparsers(dest="command", required=True)
     with_config(sub.add_parser("serve", help="run the hub"))
     with_config(sub.add_parser("check", help="validate the config"))
     with_config(sub.add_parser("reload", help="reload agents and groups"))
+    p = sub.add_parser("devices", help="manage enrolled approval devices")
+    devices = p.add_subparsers(dest="device_action", required=True)
+    with_config(devices.add_parser("list", help="show device key fingerprints"))
+    revoke = devices.add_parser("revoke", help="revoke an enrolled role")
+    with_config(revoke).add_argument("role", choices=DEVICE_ROLES)
+    p = sub.add_parser("grants", help="manage temporary access grants")
+    grants = p.add_subparsers(dest="grant_action", required=True)
+    with_config(grants.add_parser("list", help="show active grants"))
+    revoke = grants.add_parser("revoke", help="revoke grants for an agent")
+    with_config(revoke).add_argument("agent", type=control_token)
+    revoke.add_argument("grant_id", nargs="?", type=control_token)
+    p = sub.add_parser("agents", help="manage live agent access")
+    agents = p.add_subparsers(dest="agent_action", required=True)
+    cutoff = agents.add_parser("cutoff", help="cut off an agent until reload")
+    with_config(cutoff).add_argument("agent", type=control_token)
     p = with_config(sub.add_parser("authorize", help="OAuth sign-in"))
     p.add_argument("upstream")
     p = with_config(sub.add_parser("tools", help="list upstream tools"))
@@ -1558,15 +2176,62 @@ def main(argv=None):
                 "use https and --allow-remote")
         bridge(args.url, bridge_token(args))
         return 0
-    path = args.config or default_config_path()
+    path = getattr(args, "config", None) or default_config_path()
+    control_only = args.command in ("devices", "grants", "agents")
     try:
-        config = load_config(path)
+        config = load_config(path, control_only=control_only)
     except (OSError, tomllib.TOMLDecodeError, ValueError) as exc:
         sys.exit(f"agent-hub: cannot read {path}: {exc}")
     if args.command == "check":
         return check(config)
     if args.command == "reload":
         return reload_running(config)
+    if control_only:
+        try:
+            directory = None
+            if "approvals" in config:
+                settings = config["approvals"]
+                if not isinstance(settings, dict):
+                    raise ValueError("[approvals] must be a table")
+                device_dir = settings.get("device_dir")
+                if not isinstance(device_dir, str) or not device_dir:
+                    raise ValueError("[approvals] needs device_dir")
+                directory = Path(device_dir)
+            elif args.command == "devices":
+                raise ValueError("[approvals] is not configured")
+            pid_file = _pid_file(config)
+
+            def running():
+                return _locked_pid(pid_file) is not None
+
+            if args.command == "grants":
+                command = ["grants", args.grant_action]
+                if args.grant_action == "revoke":
+                    command.append(args.agent)
+                    if args.grant_id is not None:
+                        command.append(args.grant_id)
+                result = device_command(directory, " ".join(command),
+                                        hub_running=running)
+                print(json.dumps(result))
+            elif args.command == "agents":
+                device_command(directory, f"agents cutoff {args.agent}",
+                               hub_running=running)
+                print(f"Cut off {args.agent}.")
+            elif args.device_action == "list":
+                devices = device_command(directory, "list", hub_running=running)
+                for role, fingerprints in devices.items():
+                    print(f"{role}  read {fingerprints['read']}  "
+                          f"approve {fingerprints['approve']}")
+                if not devices:
+                    print("No enrolled devices.")
+            else:
+                device_command(directory, f"revoke {args.role}",
+                               hub_running=running)
+                print(f"Revoked {args.role}.")
+        except (OSError, ValueError) as exc:
+            print(f"{args.command}: {exc}", file=sys.stderr)
+            return 1
+        return 0
     if args.command in ("authorize", "tools"):
         try:
             validate_config(config)

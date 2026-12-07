@@ -9,3 +9,6 @@ private/
 secrets.env.refs
 *.env.refs
 op.env
+
+/apps/ios/Local.xcconfig
+**/xcuserdata/

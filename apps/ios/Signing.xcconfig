@@ -1,0 +1,2 @@
+PILOT_BUNDLE_ID = org.example.agenthub.pilot
+#include? "Local.xcconfig"

@@ -9,6 +9,7 @@ import io
 import logging
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastmcp import Client, FastMCP
@@ -78,6 +79,142 @@ def test_example_config_is_valid():
     assert len(hub.agent_allow(config, config["agents"]["assistant"])) == 9
     assert len(hub.agent_allow(config, config["agents"]["ide"])) == 6
     assert hub.check(config, now=0) == 0
+
+
+@pytest.fixture
+def approvals_config():
+    config = _base_config()
+    config["upstreams"]["fastmail"] = {"url": "https://mail.example.test/mcp"}
+    config["agents"]["a1"]["allow"].append("fastmail_delete_email")
+    config["approvals"] = dict(host="127.0.0.1", port=19899,
+                               device_dir="devices", agents=["a1"])
+    return config
+
+
+@pytest.mark.parametrize("agents", [{}, {"agents": []}])
+def test_approvals_needs_a_recognized_upstream(agents):
+    config = _base_config()
+    config["upstreams"].pop("todoist")
+    config["groups"].clear()
+    config["agents"].pop("a1")
+    config["approvals"] = dict(host="127.0.0.1", port=19899,
+                               device_dir="devices", **agents)
+    with pytest.raises(ValueError, match="needs a gated upstream"):
+        hub.validate_config(config)
+
+
+def test_approvals_requires_every_effective_trash_holder(approvals_config):
+    config = approvals_config
+    config["groups"]["trash"] = {"allow": ["fastmail_delete_email"]}
+    config["agents"]["a2"]["groups"] = ["trash"]
+    with pytest.raises(ValueError, match="agent 'a2'.*fastmail_delete_email"):
+        hub.validate_config(config)
+    config["approvals"]["agents"].append("a2")
+    hub.validate_config(config)
+    del config["approvals"]["agents"]
+    hub.validate_config(config)
+
+
+@pytest.mark.parametrize("upstream,tool", [
+    ("fastmail", "send_email"),
+    ("fastmail", "update_email"),
+    ("logseq", "deleteBlock"),
+    ("logseq", "batchDeleteBlockProperty"),
+    ("logseq", "batchSetBlockProperty"),
+    ("todoist", "add-comments"),
+])
+def test_approvals_requires_every_gated_tool_holder(upstream, tool, capsys):
+    config = _base_config()
+    config["upstreams"][upstream] = {"url": "http://127.0.0.1:1/mcp"}
+    tool = f"{upstream}_{tool}"
+    config["groups"]["gated"] = {"allow": [tool]}
+    config["agents"]["a1"]["groups"] = ["gated"]
+    config["approvals"] = dict(host="127.0.0.1", port=19899,
+                               device_dir="devices", agents=[])
+    with pytest.raises(ValueError, match=f"agent 'a1'.*{tool}"):
+        hub.validate_config(config)
+    config["approvals"]["agents"] = ["a1"]
+    assert hub.check(config) == 0
+    marker = "(a*)" if tool in {
+        "fastmail_update_email", "todoist_add-comments",
+    } else "(a)"
+    assert f"{tool} {marker}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("reader", ["op", "./reader", "~/reader", "", 42])
+def test_approvals_rejects_relative_key_reader(approvals_config, reader):
+    config = approvals_config
+    config["approvals"]["key_reader"] = reader
+    hub.resolve_paths(config, ROOT)
+    assert config["approvals"]["key_reader"] == reader
+    with pytest.raises(ValueError, match="key_reader must be an absolute path"):
+        hub.validate_config(config)
+
+
+def test_approvals_accepts_absolute_key_reader(approvals_config, tmp_path):
+    approvals_config["approvals"]["key_reader"] = str(tmp_path / "key-reader")
+    hub.validate_config(approvals_config)
+
+
+def test_reload_uses_system_ps(tmp_path, monkeypatch):
+    config = hub.resolve_paths(_base_config(tmp_path), tmp_path)
+    monkeypatch.setattr(hub, "_locked_pid", lambda _: 123)
+
+    def run(argv, **_):
+        assert argv == ["/bin/ps", "-p", "123", "-o", "command="]
+        return SimpleNamespace(stdout="unrelated")
+
+    monkeypatch.setattr(hub.subprocess, "run", run)
+    assert hub.reload_running(config) == 1
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "127.0.0.2", "::1"])
+def test_approvals_accepts_plain_http_on_loopback(approvals_config, host):
+    approvals_config["approvals"].update(host=host, tls=False)
+    hub.validate_config(approvals_config)
+
+
+@pytest.mark.parametrize("host", ["192.0.2.1", "2001:db8::1", "0.0.0.0", "::"])
+def test_approvals_rejects_plain_http_off_loopback(approvals_config, host):
+    approvals_config["approvals"].update(host=host, tls=False)
+    with pytest.raises(ValueError, match="tls = false requires a loopback IP"):
+        hub.validate_config(approvals_config)
+
+
+def test_approvals_tls_defaults_to_true(approvals_config):
+    approvals_config["approvals"]["host"] = "192.0.2.1"
+    hub.validate_config(approvals_config)
+    approvals_config["approvals"]["tls"] = "false"
+    with pytest.raises(ValueError, match="tls must be true or false"):
+        hub.validate_config(approvals_config)
+
+
+@pytest.mark.parametrize("url", [
+    "https://approvals.example.test", "https://approvals.example.test:8443",
+    "https://[::1]:8443",
+])
+def test_approvals_accepts_an_external_https_origin(approvals_config, url):
+    approvals_config["approvals"]["external_url"] = url
+    hub.validate_config(approvals_config)
+
+
+@pytest.mark.parametrize("url", [
+    443, "http://approvals.example.test", "https://", "https://*",
+    "https://approvals.example.test/", "https://approvals.example.test/approvals",
+    "https://approvals.example.test?q=x", "https://approvals.example.test#x",
+    "https://approvals.example.test?", "https://approvals.example.test#",
+    "https://user@approvals.example.test", "https://approvals.example.test:99999",
+])
+def test_approvals_rejects_invalid_external_urls(approvals_config, url):
+    approvals_config["approvals"]["external_url"] = url
+    with pytest.raises(ValueError, match=r"\[approvals\] external_url"):
+        hub.validate_config(approvals_config)
+
+
+def test_approvals_rejects_unknown_keys(approvals_config):
+    approvals_config["approvals"]["external_ur"] = "https://approvals.example.test"
+    with pytest.raises(ValueError, match="unknown keys: external_ur"):
+        hub.validate_config(approvals_config)
 
 
 def test_validation_rejects_bad_configs():
@@ -609,11 +746,15 @@ def test_upstream_gate_scoping_and_health(as_agent):
         client_factory=failing_shared, name="bad", mask_error_details=True,
         provider_error_strategy="raise",
     )
-    good_proxy.add_middleware(hub.UpstreamGate("good", {"a1", "a2"}, health))
+    def upstream_allowed(agent, upstream):
+        return agent == "a2" or (agent == "a1" and upstream != "bad")
+
+    good_proxy.add_middleware(hub.UpstreamGate(
+        "good", upstream_allowed, health))
     flaky_proxy.add_middleware(hub.UpstreamGate(
-        "flaky", {"a1", "a2"}, health, shared_client=flaky_shared))
+        "flaky", upstream_allowed, health, shared_client=flaky_shared))
     bad_proxy.add_middleware(hub.UpstreamGate(
-        "bad", {"a2"}, health, shared_client=failing_shared))
+        "bad", upstream_allowed, health, shared_client=failing_shared))
 
     parent = FastMCP("test-hub", mask_error_details=True)
     parent.mount(good_proxy, namespace="good")
@@ -679,7 +820,8 @@ def test_upstream_gate_retries_stale_list(as_agent):
         provider_error_strategy="raise",
     )
     proxy.add_middleware(
-        hub.UpstreamGate("oauthy", {"a1"}, health, shared_client=shared))
+        hub.UpstreamGate("oauthy", lambda agent, _: agent == "a1", health,
+                         shared_client=shared))
     parent = FastMCP("test-hub", mask_error_details=True)
     parent.mount(proxy, namespace="oauthy")
 
@@ -805,6 +947,22 @@ def _write_config(path, audit_path, agents_block):
         '[groups.r]\naccess = "read"\nallow = ["todoist_find"]\n'
         f"{agents_block}"
     )
+
+
+@pytest.mark.parametrize("name", ["my agent", "agent/name", "café", ""])
+def test_reject_agent_name_outside_control_token(tmp_path, name):
+    cfg_path = tmp_path / "hub.toml"
+    _write_config(cfg_path, tmp_path / "audit.jsonl",
+                  f'[agents."{name}"]\ntoken_sha256 = "{_sha("test")}"')
+    with pytest.raises(ValueError, match="agent .* name must use only ASCII"):
+        hub.validate_config(hub.load_config(cfg_path))
+
+
+def test_agent_name_can_start_with_hyphen(tmp_path):
+    cfg_path = tmp_path / "hub.toml"
+    _write_config(cfg_path, tmp_path / "audit.jsonl",
+                  f'[agents."-leading"]\ntoken_sha256 = "{_sha("test")}"')
+    hub.validate_config(hub.load_config(cfg_path))
 
 
 def test_live_policy_reload(tmp_path, monkeypatch):
@@ -982,6 +1140,88 @@ def test_status_page_auth_and_content(tmp_path, monkeypatch):
         assert "2020-01-01 (expired)" in ok.text
         assert "todoist_find" in ok.text
 
+
+@pytest.mark.parametrize("url, origin", [
+    ("https://hub.example.ts.net", "https://hub.example.ts.net"),
+    ("https://hub.example.ts.net/", "https://hub.example.ts.net"),
+    ("https://Hub.Example.ts.net:443", "https://hub.example.ts.net"),
+    ("https://hub.example.ts.net:8797", "https://hub.example.ts.net:8797"),
+    ("https://[::1]:8443", "https://[::1]:8443"),
+])
+def test_external_origin(url, origin):
+    assert hub.external_origin(url) == origin
+
+
+@pytest.mark.parametrize("url", [
+    "http://hub.example.ts.net",
+    "https://",
+    "https://hub.example.ts.net/mcp",
+    "https://hub.example.ts.net?x=1",
+    "https://hub.example.ts.net#x",
+    "https://user@hub.example.ts.net",
+    "https://hub.example.ts.net:99999",
+    "hub.example.ts.net",
+])
+def test_external_url_rejects_anything_but_an_origin(url):
+    config = _base_config()
+    config["hub"]["external_url"] = url
+    assert "external_url" in _error(lambda: hub.validate_config(config))
+
+
+def test_external_url_must_be_a_string():
+    config = _base_config()
+    config["hub"]["external_url"] = 443
+    assert "must be a string" in _error(lambda: hub.validate_config(config))
+
+
+def test_host_guard_without_external_url_allows_only_local_names():
+    guard = hub.host_guard(_base_config())
+    assert guard == {
+        "host_origin_protection": True,
+        "allowed_hosts": [],
+        "allowed_origins": [],
+    }
+
+
+@pytest.fixture
+def guarded(tmp_path):
+    """A hub's HTTP app with the Host guard serve() uses."""
+    config = _base_config(tmp_path)
+    config["hub"]["external_url"] = "https://hub.example.ts.net:8797"
+    server = hub.build(config)
+    app = server.http_app(**hub.host_guard(config))
+    with TestClient(app, base_url="http://127.0.0.1:18796") as client:
+        yield client
+
+
+@pytest.mark.parametrize("host", [
+    "127.0.0.1:18796", "127.0.0.1", "localhost:18796", "[::1]:18796",
+    "hub.example.ts.net:8797", "hub.example.ts.net", "HUB.example.ts.net",
+])
+def test_host_guard_admits_local_and_external_names(guarded, host):
+    # 401: past the guard, refused by the status page itself.
+    assert guarded.get("/status", headers={"host": host}).status_code == 401
+
+
+@pytest.mark.parametrize("host", [
+    "evil.example", "evil.example:18796", "hub.example.ts.net.evil.example",
+    "example.ts.net", "192.168.1.20:18796", "",
+])
+@pytest.mark.parametrize("path", ["/status", "/mcp", "/approvals/pending"])
+def test_host_guard_refuses_other_names_on_every_route(guarded, host, path):
+    response = guarded.get(path, headers={"host": host})
+    assert response.status_code == 421
+
+
+@pytest.mark.parametrize("origin, status", [
+    ("https://evil.example", 403),
+    ("https://hub.example.ts.net", 403),
+    ("https://hub.example.ts.net:8797", 401),
+    ("http://127.0.0.1:18796", 401),
+])
+def test_host_guard_checks_browser_origins(guarded, origin, status):
+    response = guarded.get("/status", headers={"origin": origin})
+    assert response.status_code == status
 
 # -- Upstream OAuth corrections ------------------------------------------
 

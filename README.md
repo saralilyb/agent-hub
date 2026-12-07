@@ -5,9 +5,9 @@ MCP servers (the upstreams) and holds their credentials. Each agent gets
 its own hub token and sees only the tools you allow it. Every tool list
 and tool call is written to an audit log, without arguments.
 
-It is one Python file on [FastMCP](https://gofastmcp.com), meant to run on
-the machine where the agents run, or on a host they reach over a private
-network.
+The Python hub runs on [FastMCP](https://gofastmcp.com), on the machine
+where agents run or on a host they reach over a private network. An
+optional approval flow uses the companion iPhone and Apple Watch apps.
 
 ## Why
 
@@ -37,12 +37,19 @@ for itself which tools it may use. With the hub:
 - Tools only. Resources and prompts are switched off.
 - Upstreams must speak Streamable HTTP. Local stdio servers are not
   proxied.
-- Policy is per tool, not per argument, and the hub does not ask a human
-  before a call. Approval prompts belong to the client; the read-only
-  hints above give it something reliable to act on.
-- The hub serves plain HTTP. Keep it on loopback, or put TLS in front of
-  it (Tailscale Serve, a reverse proxy). It logs a warning when bound to
-  anything else.
+- Policy is per tool. The optional approval listener requires a signed device
+  decision for Fastmail sends and Trash moves, Logseq block deletion and batch
+  property edits, Fastmail moves to Junk or unverified folders, and Todoist
+  comments whose projects cannot all be verified as private.
+- The MCP listener serves plain HTTP. Keep it on loopback, or put TLS in
+  front of it (Tailscale Serve, a reverse proxy). The optional device
+  listener uses a separate port and serves HTTPS by default. It can serve
+  HTTP on loopback behind a TLS-terminating proxy.
+- Every request must name the hub in its `Host` header by a loopback
+  address, the address it binds to, or the host of `external_url`;
+  anything else gets 421. This stops DNS rebinding: a web page cannot
+  reach the hub through a name it controls. A browser `Origin` must be the
+  request's own origin or `external_url`'s.
 - Hub tokens are static bearer tokens. Give each one an `expires` date and
   the narrowest tool list that works.
 
@@ -106,11 +113,17 @@ variable is removed from the environment once read.
 the OAuth store and the pid file), `audit_log` (default
 `<state_dir>/audit.jsonl`), `audit_max_bytes` and `audit_backups`
 (rotation, default 10 MB and 5), `oauth_key` (a Fernet key that encrypts
-the OAuth store; required if any upstream uses OAuth), `oauth_dir`.
+the OAuth store; required if any upstream uses OAuth), `oauth_dir`,
+`external_url` (the hub's HTTPS origin as other machines reach it, for
+example through Tailscale Serve: `https://HOST` or `https://HOST:PORT`,
+no path).
 
 **`[hub.status]`**: `user` (default `admin`) and `password` for a
-read-only status page at `/status`: upstream health, agents with their
-tools and expiry dates, and the last 100 audit events.
+read-only status page at `/status` with upstream health, agent tools and
+expiry dates, active grants, agent cutoffs, pending approvals, an approval
+timeline, and recent audit events. `/status/timeline.json` uses the same HTTP
+Basic authentication and returns approval and grant metadata. Both routes
+are on the hub listener and can be served through its TLS proxy.
 
 **`[upstreams.NAME]`**: `url`, optional `headers`, or `auth = "oauth"`
 with a `callback_port` and optional `scopes`. Tools appear to agents as
@@ -133,6 +146,9 @@ such a tool writes.
 **`[agents.NAME]`**: `token_sha256` (one hash, or a list while rotating),
 `groups`, `allow`, `expires` (a TOML date such as `2027-06-30`; from the
 start of that day the token stops working), `read_only = true`.
+`requestable_groups` lists the groups the agent can request through device
+approval. For a read-only agent, every tool in those groups must be classified
+as read-only. `disabled = true` blocks all authentication and tool access.
 
 ## Commands
 
@@ -150,7 +166,13 @@ hub process.
 - `check` validates the config and lists agents, tool counts and expiry
   dates. It exits non-zero if the config is invalid or a token has
   expired, and warns about secrets written into the file as literals.
-- `reload` reloads `[agents]` and `[groups]` in the running hub.
+- `reload` reloads `[agents]` and `[groups]` and clears temporary grants,
+  in-memory cutoffs, and pending approvals.
+- `grants list` shows active grants as JSON. `grants revoke AGENT [GRANT_ID]`
+  revokes a specific grant or all active grants for the agent.
+- `agents cutoff AGENT` blocks the agent until reload or restart, revokes its
+  grants, and cancels its pending approvals. These live controls use the
+  private Unix socket created by the approval service.
 - `authorize UPSTREAM` signs in to an OAuth upstream (opens a browser).
 - `hash-token` prints the SHA-256 of a token read from stdin.
 - `bridge` serves the hub over stdio for one agent (see Antigravity
@@ -229,6 +251,49 @@ a message naming the command to run.
 **Audit log.** One JSON object per line: time, agent, method, tool,
 decision (`allow` or `deny`), error type, and duration. Arguments and
 results are never logged.
+
+**Device approvals.** To use a TLS-terminating proxy such as Tailscale Serve,
+bind `[approvals].host` to a loopback IP, set `tls = false`, and set
+`external_url` to the proxy's HTTPS origin. Route `/approvals/` to the device
+listener and use the HTTPS origin as `endpoint` in each device's `pair.json`.
+Omit `pin` to use Apple system TLS trust. See [the device protocol](PROTOCOL.md)
+for the proxy command, enrollment, signing and audit behavior. Protect the
+hub's configuration, code and credential store with a separate operating
+system account if agents can run commands on the host.
+
+**Temporary access.** With `[approvals]` enabled, agents with
+`requestable_groups` can call `hub_request_access(group, reason,
+duration_minutes=15)`. The signed review shows the exact tools, reason, and
+duration (5 to 60 minutes). Clients re-call `tools/list` after a decision,
+expiry, or revocation to refresh the visible tools. Per-action approvals
+still apply to granted tools. If `[approvals].agents` is set, include every
+agent that can use a gated tool through baseline access or a temporary grant.
+The reason is included only in the approval review and in-memory grant.
+
+**Signed deploys (role account).** When the hub runs under a dedicated OS role
+account, keep `allowed_signers` root-owned and list only your hardware-backed
+signing keys (never a no-touch key reachable by agents on the hub host). To
+promote a reviewed commit when your signing key lives on another workstation:
+
+```sh
+# On the workstation holding your hardware signing key:
+git fetch <hub-host>:<path-to-repo> approvals
+git checkout -B approvals-sign FETCH_HEAD
+git diff HEAD~1                  # review every line before signing
+git commit --amend -S --no-edit  # sign with your hardware key
+git push <hub-host>:<path-to-repo> HEAD:refs/heads/approvals-signed
+git rev-parse HEAD               # copy the 40-char signed commit SHA
+
+# On the hub host (as root, using the root-owned deployer):
+sudo /path/to/runtime/deploy-signed <40-char-sha> <path-to-repo>
+sudo launchctl kickstart -k system/<service-label>
+```
+
+Use the root-owned control wrapper (`hubctl`) for day-to-day role operations
+with a clean `PATH`: `sudo /path/to/runtime/hubctl reload`,
+`hubctl devices list`, `hubctl devices revoke phone|watch`,
+`hubctl grants list`, `hubctl grants revoke AGENT [GRANT_ID]`, or
+`hubctl agents cutoff AGENT`.
 
 ## Separate instances
 

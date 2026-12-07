@@ -60,6 +60,7 @@ def _config(probe_port, hub_port, state, tokens, extra_agents=""):
 name = "e2e-hub"
 port = {hub_port}
 state_dir = "{state}"
+external_url = "https://hub.example.test:8797"
 
 [hub.status]
 user = "ops"
@@ -279,6 +280,24 @@ def test_status_page(stack):
     assert r.status_code == 200
     assert "2020-01-01 (expired)" in r.text
     assert "read-only" in r.text
+
+def test_host_guard_in_the_running_hub(stack):
+    status, mcp = stack["base"] + "/status", stack["url"]
+
+    def get(url, **headers):
+        return httpx.get(url, headers=headers, timeout=10).status_code
+
+    assert get(status, host="hub.example.test:8797") == 401
+    assert get(status, host="localhost") == 401
+    assert get(status, host="evil.example") == 421
+    assert get(status, host="evil.example",
+               **{"x-forwarded-host": "127.0.0.1"}) == 421
+    assert get(status, origin="https://evil.example") == 403
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    r = httpx.post(mcp, json=call, headers={"host": "evil.example"},
+                   timeout=10)
+    assert r.status_code == 421
+
 
 
 def test_bridge_over_stdio(stack):

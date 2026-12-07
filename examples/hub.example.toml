@@ -13,6 +13,9 @@ path = "/mcp"
 # state_dir = "~/.local/state/agent-hub"   # OAuth store and pid file
 # audit_log = "~/.local/state/agent-hub/audit.jsonl"
 oauth_key = "env:AGENT_HUB_OAUTH_KEY"      # Fernet key for the OAuth store
+# The hub's HTTPS origin as other machines reach it (TLS in front). Requests
+# naming any other host than this or loopback get 421.
+# external_url = "https://hub.example.ts.net:8797"
 
 # Optional read-only status page at /status (HTTP basic auth).
 [hub.status]
