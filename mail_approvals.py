@@ -157,8 +157,10 @@ class MailApprovals(ApprovalQueue):
         super().__init__(gated_tools(self.upstreams), None, self.execute)
         self.conditional = self.gated & CONDITIONALLY_GATED
 
-    async def lookup(self, upstream, tool, arguments):
+    async def lookup(self, upstream, tool, arguments, *, ensure_allowed=None):
         async with Client(self.upstreams[upstream]) as client:
+            if ensure_allowed is not None:
+                ensure_allowed()
             return await client.call_tool(tool, arguments)
 
     async def review(self, arguments):
@@ -400,7 +402,7 @@ class MailApprovals(ApprovalQueue):
         except Exception:
             pass  # "unknown" remains visible in the review.
 
-    async def dispatch_approved(self, call):
+    async def dispatch_approved(self, call, *, ensure_allowed=None):
         tool = call["tool"]
         if tool in (SEND_TOOL, DELETE_BLOCK_TOOL):
             review = (self.review_send if tool == SEND_TOOL
@@ -415,13 +417,19 @@ class MailApprovals(ApprovalQueue):
                 ) from None
             if not unchanged:
                 raise DispatchAborted("Approval review changed")
-        await super().dispatch_approved(call)
+        if ensure_allowed is None:
+            await super().dispatch_approved(call)
+        else:
+            ensure_allowed()
+            await self.dispatch(tool, call["arguments"],
+                                ensure_allowed=ensure_allowed)
 
-    async def execute(self, tool, arguments):
+    async def execute(self, tool, arguments, *, ensure_allowed=None):
         if tool not in self.gated:
             raise ValueError("Unexpected approved tool")
         upstream, _, name = tool.partition("_")
-        result = await self.lookup(upstream, name, arguments)
+        result = await self.lookup(upstream, name, arguments,
+                                   ensure_allowed=ensure_allowed)
         if result.is_error:
             raise ValueError("Approved tool returned an error")
         if tool == TRASH_TOOL:
@@ -442,7 +450,7 @@ async def serve(hub, hub_options, settings, policy):
     directory = Path(settings["device_dir"])
     with registry_lock(directory):
         registry = DeviceRegistry(directory)
-        async with device_control(registry):
+        async with device_control(registry, policy):
             await serve_with_registry(hub, hub_options, settings, policy,
                                       registry)
 

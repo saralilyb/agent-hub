@@ -118,7 +118,7 @@ def test_approval_timeline_is_bounded_and_handles_incomplete_requests(tmp_path):
     ("approved", "approved", 1000, None),
     ("denied", "denied", 1000, 1000),
     ("expired", "expired", None, 1000),
-    ("cancelled", "expired", None, 1000),
+    ("cancelled", "cancelled", None, 1000),
     ("aborted", "aborted", None, 1000),
     ("dispatching", "dispatching", None, None),
 ])

@@ -29,6 +29,7 @@ from approvals import signed_fields
 DEVICE_ROLES = ("phone", "watch")
 DEVICE_OPS = {"enroll", "pending", "approve", "deny", "push-token"}
 CONTROL_SOCKET = "control.sock"
+CONTROL_TOKEN = re.compile(r"[A-Za-z0-9._-]+")
 MAX_TICKET_FAILURES = 5
 
 
@@ -332,7 +333,30 @@ def registry_lock(directory):
         os.close(fd)
 
 
-def _control_command(registry, command):
+def control_token(value):
+    if not CONTROL_TOKEN.fullmatch(value):
+        raise ValueError("expected an ASCII agent or grant ID")
+    return value
+
+
+def _control_command(registry, command, policy=None):
+    fields = command.split(" ")
+    if fields[0] in ("grants", "agents"):
+        if policy is None:
+            raise ValueError("the hub is not running")
+        match fields:
+            case ["grants", "list"]:
+                grants = policy.active_grants()
+                for grant in grants:
+                    del grant["expires_at"]
+                return grants
+            case ["grants", "revoke", agent, *ids] if len(ids) <= 1:
+                return policy.revoke_grants(control_token(agent),
+                                            *map(control_token, ids))
+            case ["agents", "cutoff", agent]:
+                policy.cutoff(control_token(agent))
+                return None
+        raise ValueError("unknown grant or agent command")
     if command == "list":
         return registry.fingerprints()
     action, _, role = command.partition(" ")
@@ -343,18 +367,18 @@ def _control_command(registry, command):
 
 
 @asynccontextmanager
-async def device_control(registry):
+async def device_control(registry, policy):
     async def handle(reader, writer):
         try:
             raw = await asyncio.wait_for(reader.readline(), timeout=2)
             if raw.endswith(b"\n"):
                 try:
                     reply = {"result": _control_command(
-                        registry, raw[:-1].decode("ascii"))}
+                        registry, raw[:-1].decode("ascii"), policy)}
                 except ValueError as exc:
                     reply = {"error": str(exc)}
                 except (OSError, KeyError):
-                    reply = {"error": "could not access the device registry"}
+                    reply = {"error": "could not complete the control command"}
                 writer.write(json.dumps(reply).encode() + b"\n")
                 await writer.drain()
         except (TimeoutError, ValueError, ConnectionError):
@@ -372,7 +396,7 @@ async def device_control(registry):
             path.chmod(0o600)
             listener.listen()
             server = await asyncio.start_unix_server(handle, sock=listener,
-                                                     limit=128)
+                                                     limit=8192)
             async with server:
                 yield
         finally:
@@ -380,20 +404,31 @@ async def device_control(registry):
 
 
 def device_command(directory, command, *, hub_running):
+    def offline():
+        if hub_running():
+            raise ValueError("the running hub has no device control socket "
+                             "available")
+        if command == "grants list":
+            return []
+        if command.startswith(("grants ", "agents ")):
+            raise ValueError("the hub is not running")
+        with registry_lock(directory):
+            return _control_command(DeviceRegistry(directory), command)
+
+    if directory is None:
+        return offline()
     path = directory / CONTROL_SOCKET
+    if not path.exists():
+        return offline()
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(5)
         try:
             client.connect(str(path))
         except (FileNotFoundError, ConnectionRefusedError):
-            if hub_running():
-                raise ValueError("the running hub has no device control socket"
-                                 " available") from None
-            with registry_lock(directory):
-                return _control_command(DeviceRegistry(directory), command)
+            return offline()
         client.sendall(command.encode("ascii") + b"\n")
         with client.makefile("rb") as stream:
-            response = json.loads(stream.readline(8192))
+            response = json.loads(stream.readline())
     if "error" in response:
         raise ValueError(response["error"])
     return response["result"]

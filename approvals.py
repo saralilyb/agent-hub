@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from fastmcp.exceptions import ToolError
 
 MAX_CALL_BYTES = 65536
+REQUEST_ACCESS_TOOL = "hub_request_access"
 
 
 def canonical_json(value):
@@ -53,6 +54,7 @@ class Pending:
     agent: str
     tool: str
     created_at: float
+    cancelled: bool = False
 
 
 class ApprovalQueue:
@@ -75,7 +77,9 @@ class ApprovalQueue:
         self.recent_requests = {}
         self.denied_until = {}
         self.running = set()
+        self._dispatching = {}
         self.on_pending = None
+        self.dispatch_access = None
 
     def requires(self, agent, tool):
         return tool in self.gated
@@ -98,6 +102,18 @@ class ApprovalQueue:
     def check_cooldown(self, agent, now):
         if now < self.denied_until.get(agent, now):
             raise ToolError("Approval requests are in denial cooldown")
+
+    def cancel(self, audit, agent=None):
+        for pending in self._dispatching.values():
+            if agent is None or pending.agent == agent:
+                pending.cancelled = True
+        cancelled = [(identifier, pending)
+                     for identifier, pending in self.pending.items()
+                     if agent is None or pending.agent == agent]
+        for identifier, _ in cancelled:
+            del self.pending[identifier]
+        for identifier, pending in cancelled:
+            self.record(audit, identifier, pending, "cancelled")
 
     @staticmethod
     def record(audit, identifier, pending, decision, **extra):
@@ -174,23 +190,43 @@ class ApprovalQueue:
         self.record(audit, identifier, pending, "approved", device=device)
         # Log the claim before performing I/O. A lost response is ambiguous.
         self.record(audit, identifier, pending, "dispatching")
-        task = asyncio.create_task(self._execute(audit, identifier, pending))
+        self._dispatching[identifier] = pending
+        task = asyncio.create_task(self._execute(
+            audit, identifier, pending, allowed, device,
+        ))
         self.running.add(task)
         task.add_done_callback(self.running.discard)
         return await asyncio.shield(task)
 
-    async def dispatch_approved(self, call):
+    async def dispatch_approved(self, call, *, ensure_allowed=None):
+        if ensure_allowed is not None:
+            ensure_allowed()
         await self.dispatch(call["tool"], call["arguments"])
 
-    async def _execute(self, audit, identifier, pending):
+    async def _execute(self, audit, identifier, pending, allowed, device):
+        def ensure_allowed():
+            if pending.cancelled or not allowed(pending.agent, pending.tool):
+                raise DispatchAborted("Approval is no longer authorized")
+
         start = time.monotonic()
         try:
-            await self.dispatch_approved(json.loads(pending.call))
+            ensure_allowed()
+            call = json.loads(pending.call)
+            if pending.tool == REQUEST_ACCESS_TOOL:
+                if self.dispatch_access is None:
+                    raise DispatchAborted("Access grants are unavailable")
+                self.dispatch_access(identifier, call, device)
+            else:
+                await self.dispatch_approved(
+                    call, ensure_allowed=ensure_allowed,
+                )
             outcome = "succeeded"
         except DispatchAborted:
             outcome = "aborted"
         except Exception:
             outcome = "unknown"
+        finally:
+            del self._dispatching[identifier]
         self.record(audit, identifier, pending, outcome,
                     ms=round((time.monotonic() - start) * 1000))
         return outcome

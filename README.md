@@ -120,9 +120,9 @@ no path).
 
 **`[hub.status]`**: `user` (default `admin`) and `password` for a
 read-only status page at `/status` with upstream health, agent tools and
-expiry dates, pending approvals, an approval timeline, and recent audit
-events. `/status/timeline.json` uses the same HTTP Basic authentication and
-returns approval metadata without tool arguments or results. Both routes
+expiry dates, active grants, agent cutoffs, pending approvals, an approval
+timeline, and recent audit events. `/status/timeline.json` uses the same HTTP
+Basic authentication and returns approval and grant metadata. Both routes
 are on the hub listener and can be served through its TLS proxy.
 
 **`[upstreams.NAME]`**: `url`, optional `headers`, or `auth = "oauth"`
@@ -146,6 +146,9 @@ such a tool writes.
 **`[agents.NAME]`**: `token_sha256` (one hash, or a list while rotating),
 `groups`, `allow`, `expires` (a TOML date such as `2027-06-30`; from the
 start of that day the token stops working), `read_only = true`.
+`requestable_groups` lists the groups the agent can request through device
+approval. For a read-only agent, every tool in those groups must be classified
+as read-only. `disabled = true` blocks all authentication and tool access.
 
 ## Commands
 
@@ -163,7 +166,13 @@ hub process.
 - `check` validates the config and lists agents, tool counts and expiry
   dates. It exits non-zero if the config is invalid or a token has
   expired, and warns about secrets written into the file as literals.
-- `reload` reloads `[agents]` and `[groups]` in the running hub.
+- `reload` reloads `[agents]` and `[groups]` and clears temporary grants,
+  in-memory cutoffs, and pending approvals.
+- `grants list` shows active grants as JSON. `grants revoke AGENT [GRANT_ID]`
+  revokes a specific grant or all active grants for the agent.
+- `agents cutoff AGENT` blocks the agent until reload or restart, revokes its
+  grants, and cancels its pending approvals. These live controls use the
+  private Unix socket created by the approval service.
 - `authorize UPSTREAM` signs in to an OAuth upstream (opens a browser).
 - `hash-token` prints the SHA-256 of a token read from stdin.
 - `bridge` serves the hub over stdio for one agent (see Antigravity
@@ -252,6 +261,15 @@ for the proxy command, enrollment, signing and audit behavior. Protect the
 hub's configuration, code and credential store with a separate operating
 system account if agents can run commands on the host.
 
+**Temporary access.** With `[approvals]` enabled, agents with
+`requestable_groups` can call `hub_request_access(group, reason,
+duration_minutes=15)`. The signed review shows the exact tools, reason, and
+duration (5 to 60 minutes). Clients re-call `tools/list` after a decision,
+expiry, or revocation to refresh the visible tools. Per-action approvals
+still apply to granted tools. If `[approvals].agents` is set, include every
+agent that can use a gated tool through baseline access or a temporary grant.
+The reason is included only in the approval review and in-memory grant.
+
 **Signed deploys (role account).** When the hub runs under a dedicated OS role
 account, keep `allowed_signers` root-owned and list only your hardware-backed
 signing keys (never a no-touch key reachable by agents on the hub host). To
@@ -273,7 +291,9 @@ sudo launchctl kickstart -k system/<service-label>
 
 Use the root-owned control wrapper (`hubctl`) for day-to-day role operations
 with a clean `PATH`: `sudo /path/to/runtime/hubctl reload`,
-`hubctl devices list`, or `hubctl devices revoke phone|watch`.
+`hubctl devices list`, `hubctl devices revoke phone|watch`,
+`hubctl grants list`, `hubctl grants revoke AGENT [GRANT_ID]`, or
+`hubctl agents cutoff AGENT`.
 
 ## Separate instances
 

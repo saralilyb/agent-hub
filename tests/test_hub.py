@@ -746,11 +746,15 @@ def test_upstream_gate_scoping_and_health(as_agent):
         client_factory=failing_shared, name="bad", mask_error_details=True,
         provider_error_strategy="raise",
     )
-    good_proxy.add_middleware(hub.UpstreamGate("good", {"a1", "a2"}, health))
+    def upstream_allowed(agent, upstream):
+        return agent == "a2" or (agent == "a1" and upstream != "bad")
+
+    good_proxy.add_middleware(hub.UpstreamGate(
+        "good", upstream_allowed, health))
     flaky_proxy.add_middleware(hub.UpstreamGate(
-        "flaky", {"a1", "a2"}, health, shared_client=flaky_shared))
+        "flaky", upstream_allowed, health, shared_client=flaky_shared))
     bad_proxy.add_middleware(hub.UpstreamGate(
-        "bad", {"a2"}, health, shared_client=failing_shared))
+        "bad", upstream_allowed, health, shared_client=failing_shared))
 
     parent = FastMCP("test-hub", mask_error_details=True)
     parent.mount(good_proxy, namespace="good")
@@ -816,7 +820,8 @@ def test_upstream_gate_retries_stale_list(as_agent):
         provider_error_strategy="raise",
     )
     proxy.add_middleware(
-        hub.UpstreamGate("oauthy", {"a1"}, health, shared_client=shared))
+        hub.UpstreamGate("oauthy", lambda agent, _: agent == "a1", health,
+                         shared_client=shared))
     parent = FastMCP("test-hub", mask_error_details=True)
     parent.mount(proxy, namespace="oauthy")
 
