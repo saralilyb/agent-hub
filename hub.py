@@ -87,6 +87,7 @@ from key_value.aio.wrappers.encryption import (  # noqa: E402
 from mcp.types import ToolAnnotations  # noqa: E402
 from starlette.responses import HTMLResponse, JSONResponse, Response  # noqa: E402
 
+import hindsight_tools  # noqa: E402
 import mail_approvals  # noqa: E402
 from apns import DEFAULT_KEY_READER  # noqa: E402
 from approvals import (  # noqa: E402
@@ -108,7 +109,7 @@ BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{16,}")
 MIN_TOKEN_LENGTH = 32
 EXPIRY_WARNING_DAYS = 14
 
-TOP_KEYS = {"hub", "upstreams", "groups", "agents", "approvals"}
+TOP_KEYS = {"hub", "upstreams", "groups", "agents", "approvals", "hindsight"}
 HUB_KEYS = {
     "name", "host", "port", "path", "state_dir", "audit_log",
     "audit_max_bytes", "audit_backups", "oauth_key", "oauth_dir", "status",
@@ -130,8 +131,8 @@ class SecretRedactor:
         self._secrets: list[str] = []
         self._installed = False
 
-    def add(self, secret: str) -> None:
-        if len(secret) < 4:
+    def add(self, secret: str, *, min_length: int = 4) -> None:
+        if len(secret) < min_length:
             return
         candidates = {secret, quote(secret, safe="")}
         changed = False
@@ -378,17 +379,22 @@ def _check_keys(owner, spec, allowed):
         raise ValueError(f"{owner} has unknown keys: {', '.join(unknown)}")
 
 
-def _check_tool_names(owner, tools, upstreams):
+def _check_tool_names(owner, tools, config):
     for tool in tools:
         if tool == REQUEST_ACCESS_TOOL:
             raise ValueError(f"{owner} uses reserved tool {tool!r}")
+        if tool in hindsight_tools.TOOL_NAMES:
+            if "hindsight" not in config:
+                raise ValueError(f"{owner} allows {tool!r}, which needs "
+                                 "[hindsight]")
+            continue
         if "_" not in tool:
             raise ValueError(
                 f"{owner} allow entry {tool!r} must be prefixed with "
                 "'<upstream>_'"
             )
         upstream = tool.split("_", 1)[0]
-        if upstream not in upstreams:
+        if upstream not in config["upstreams"]:
             raise ValueError(
                 f"{owner} allows {tool!r}, but upstream {upstream!r} "
                 "is not configured"
@@ -401,6 +407,8 @@ def _validate_upstreams(config):
         owner = f"upstream {name!r}"
         if name == REQUEST_ACCESS_TOOL.partition("_")[0]:
             raise ValueError(f"{owner} is reserved for {REQUEST_ACCESS_TOOL}")
+        if name == "hindsight" and "hindsight" in config:
+            raise ValueError(f"{owner} conflicts with [hindsight]")
         if "_" in name:
             raise ValueError(f"upstream name {name!r} must not contain '_'")
         _check_keys(owner, spec, UPSTREAM_KEYS)
@@ -424,7 +432,6 @@ def _validate_upstreams(config):
 
 def _validate_groups(config):
     groups = config.get("groups", {})
-    upstreams = config.get("upstreams", {})
     for gname, spec in groups.items():
         owner = f"group {gname!r}"
         if gname == REQUEST_ACCESS_TOOL:
@@ -433,8 +440,12 @@ def _validate_groups(config):
         access = spec.get("access")
         if access not in (None, "read"):
             raise ValueError(f"{owner} access must be \"read\" or absent")
-        _check_tool_names(owner, expand_groups(groups, [gname]), upstreams)
+        tools = expand_groups(groups, [gname])
+        _check_tool_names(owner, tools, config)
         if access == "read":
+            if hindsight_tools.RETAIN in tools:
+                raise ValueError(f"read {owner} allows write tool "
+                                 f"{hindsight_tools.RETAIN}")
             for nested in spec.get("groups", []):
                 if groups.get(nested, {}).get("access") != "read":
                     raise ValueError(
@@ -445,7 +456,6 @@ def _validate_groups(config):
 
 def _validate_agents(config):
     agents = config.get("agents", {})
-    upstreams = config.get("upstreams", {})
     groups = config.get("groups", {})
     reads = read_tools(config)
     seen_hashes: dict[str, str] = {}
@@ -489,7 +499,7 @@ def _validate_agents(config):
             expand_groups(groups, spec.get("groups", []))
             | set(spec.get("allow", []))
         )
-        _check_tool_names(owner, tools, upstreams)
+        _check_tool_names(owner, tools, config)
         if spec.get("read_only"):
             extra = sorted(tools - reads)
             if extra:
@@ -518,7 +528,7 @@ def _validate_shapes(config):
         value = config.setdefault(section, {})
         if not isinstance(value, dict):
             raise ValueError(f"[{section}] must be a table")
-    if not config["upstreams"]:
+    if not config["upstreams"] and "hindsight" not in config:
         raise ValueError("config needs at least one [upstreams.NAME]")
     hub = config.get("hub", {})
     _check_keys("[hub]", hub, HUB_KEYS)
@@ -562,7 +572,7 @@ def _validate_shapes(config):
 
 
 def secret_literals(config):
-    """Secret-bearing settings written as literals instead of env refs."""
+    """Flag literal credentials and register available Hindsight keys."""
     def literal(value):
         return isinstance(value, str) and not (
             value.startswith("env:") or "${" in value)
@@ -573,6 +583,8 @@ def secret_literals(config):
         found.append("[hub] oauth_key")
     if literal(hub.get("status", {}).get("password")):
         found.append("[hub.status] password")
+    if "hindsight" in config:
+        _hindsight_key(config["hindsight"], required=False)
     for name, spec in config.get("upstreams", {}).items():
         for header, value in spec.get("headers", {}).items():
             if literal(value):
@@ -583,9 +595,25 @@ def secret_literals(config):
     return found
 
 
+def _hindsight_key(spec, *, required=True):
+    def resolve_env(reference):
+        name = reference[4:]
+        if required or name in _SECRETS or os.environ.get(name):
+            return resolve_value(reference)
+        return None
+
+    key = hindsight_tools.resolve_api_key(spec["api_key"], resolve_env,
+                                          required=required)
+    if key is not None:
+        REDACTOR.add(key, min_length=1)
+    return key
+
+
 def validate_config(config):
     """Validate the whole config; raise ValueError on the first problem."""
     _validate_shapes(config)
+    if "hindsight" in config:
+        hindsight_tools.validate_config(config["hindsight"])
     _validate_upstreams(config)
     _validate_groups(config)
     _validate_agents(config)
@@ -1633,10 +1661,14 @@ def render_status(config, policy):
     reads = read_tools(config)
     marks = approval_marks(config)
     rows = []
-    for name, spec in config["upstreams"].items():
+    upstream_auth = {name: spec.get("auth", "header")
+                     for name, spec in config["upstreams"].items()}
+    if "hindsight" in config:
+        upstream_auth["hindsight"] = "header"
+    for name, auth in upstream_auth.items():
         state = policy.health.state.get(name, {})
         rows.append(
-            f"<tr><td>{e(name)}</td><td>{e(spec.get('auth', 'header'))}</td>"
+            f"<tr><td>{e(name)}</td><td>{e(auth)}</td>"
             f"<td>{e(state.get('ok') or '-')}</td>"
             f"<td>{e(state.get('error') or '-')}</td></tr>"
         )
@@ -1719,7 +1751,10 @@ def build(config, *, config_path=None, approvals=None):
         max_bytes=hub_cfg.get("audit_max_bytes", 10 * 1024 * 1024),
         backups=hub_cfg.get("audit_backups", 5),
     )
-    health = Health(config["upstreams"])
+    health_names = list(config["upstreams"])
+    if "hindsight" in config:
+        health_names.append("hindsight")
+    health = Health(health_names)
     agents = config.get("agents", {})
     allow_map = {a: agent_allow(config, s) for a, s in agents.items()}
     needs_store = any(
@@ -1736,8 +1771,10 @@ def build(config, *, config_path=None, approvals=None):
         try:
             new_cfg = load_config(config_path)
             validate_config(new_cfg)
-            if new_cfg.get("approvals") != config.get("approvals"):
-                raise ValueError("changing approvals requires a hub restart")
+            for section in ("approvals", "hindsight"):
+                if new_cfg.get(section) != config.get(section):
+                    raise ValueError(f"changing {section} requires a hub "
+                                     "restart")
         except (OSError, tomllib.TOMLDecodeError, ValueError) as exc:
             log.error("policy reload failed (keeping current policy): %s", exc)
             audit.write(
@@ -1821,6 +1858,10 @@ def build(config, *, config_path=None, approvals=None):
             # Policy handles raw arguments before FastMCP can coerce them.
             raise ToolError(DENIED)
 
+    if "hindsight" in config:
+        hindsight = config["hindsight"]
+        hindsight_tools.register(hub, policy, hindsight,
+                                 _hindsight_key(hindsight), denied=DENIED)
     hub.add_middleware(policy)
     status_route(hub, config, policy)
     hub.reload_policy = reload_policy
@@ -1916,6 +1957,7 @@ def serve(config, config_path):
 def check(config, *, now=None):
     try:
         validate_config(config)
+        literals = secret_literals(config)
     except ValueError as exc:
         print(f"invalid: {exc}", file=sys.stderr)
         return 1
@@ -1934,7 +1976,7 @@ def check(config, *, now=None):
             print("  " + ", ".join(t + marks[t] for t in gated))
         if "(expired)" in label:
             status = 1
-    for where in secret_literals(config):
+    for where in literals:
         print(f"warning: {where} is a literal; use env:NAME or ${{NAME}}",
               file=sys.stderr)
     print(f"ok: {len(config.get('agents', {}))} agents, "

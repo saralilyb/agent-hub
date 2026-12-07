@@ -150,6 +150,22 @@ start of that day the token stops working), `read_only = true`.
 approval. For a read-only agent, every tool in those groups must be classified
 as read-only. `disabled = true` blocks all authentication and tool access.
 
+**`[hindsight]`** enables four tools backed by a Hindsight authorization
+proxy. Set `url` to an HTTPS or loopback HTTP base URL and `api_key` to
+`env:HINDSIGHT_API_KEY` or `file:/absolute/path` with a private single-line
+key. `dev_bank` and `shared_bank` default to `dev` and `shared`.
+
+Grant `hindsight_recall_dev` and `hindsight_reflect_dev` through a read
+group. Put `hindsight_retain_dev` in a separate write group for agents
+named `harness-host`, such as `codex-workstation`. The hub stamps each
+note with the authenticated agent and repository tag and audits receipt
+IDs and content hashes. `max_content_chars` defaults to 2,000 and
+`retains_per_agent_per_hour` defaults to 30. Set
+`forbid_speaker_prefixes = ["User:", "Assistant ("]` to reject matching
+line prefixes. The proxy request `timeout` defaults to 30 seconds.
+Put `hindsight_recall_shared` in a requestable read group for temporary
+device-approved access. Changes to `[hindsight]` require a restart.
+
 ## Commands
 
 `./agent-hub COMMAND` runs `hub.py` from the repository's environment and
