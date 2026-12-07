@@ -73,6 +73,8 @@ def validate_config(spec):
             r"[A-Za-z0-9_-]{1,64}", value
         ):
             raise ValueError(f"[hindsight] {key} must be a bank name")
+    if settings["dev_bank"] == settings["shared_bank"]:
+        raise ValueError("[hindsight] dev_bank and shared_bank must differ")
     for key, lower, upper, types in (
         ("max_content_chars", 100, 10000, (int,)),
         ("retains_per_agent_per_hour", 1, 1000, (int,)),
@@ -99,10 +101,12 @@ def resolve_api_key(ref, resolve_env, *, required):
         try:
             fd = os.open(ref[5:], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
             with os.fdopen(fd, encoding="utf-8") as stream:
-                mode = os.fstat(stream.fileno()).st_mode
-                if not stat.S_ISREG(mode) or mode & 0o044:
+                info = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077
+                        or info.st_uid not in (0, os.geteuid())):
                     raise ValueError("[hindsight] api_key file must be regular "
-                                     "and unreadable by group or other users")
+                                     "and owned by root or the effective user, "
+                                     "with no group or other permissions")
                 key = stream.read().strip()
         except FileNotFoundError:
             if not required:
@@ -162,29 +166,45 @@ def _claimed_metadata(**fields):
     return metadata
 
 
+def _normalize_speaker_prefix(line):
+    cleaned = "".join(
+        char for char in unicodedata.normalize("NFKC", line)
+        if unicodedata.category(char) not in ("Cf", "Cc", "Mn")
+    )
+    cleaned = re.sub(r"""^[\s>*_#\-•"'\[\]()]+""", "", cleaned)
+    return re.sub(r"\s+([:(])", r"\1", cleaned).casefold()
+
+
 def register(hub, policy, spec, api_key, *, denied):
     settings = DEFAULTS | spec
     base_url = settings["url"].rstrip("/")
     dev_bank, shared_bank = settings["dev_bank"], settings["shared_bank"]
-    prefixes = tuple(p.casefold() for p in settings["forbid_speaker_prefixes"])
+    prefixes = tuple(_normalize_speaker_prefix(p)
+                     for p in settings["forbid_speaker_prefixes"])
     retain_times = defaultdict(deque)
+    upstream_errors = (
+        httpx.HTTPError, httpx.InvalidURL, ValueError, RecursionError,
+    )
 
     async def post(bank, path, payload):
-        try:
-            async with httpx.AsyncClient(
-                timeout=settings["timeout"], follow_redirects=False,
-                trust_env=False, headers={"Authorization": f"Bearer {api_key}"},
-            ) as client:
-                response = await client.post(
-                    f"{base_url}/v1/default/banks/{bank}/{path}", json=payload,
-                )
-                response.raise_for_status()
-                result = response.json()
-        except (httpx.HTTPError, httpx.InvalidURL, ValueError, RecursionError):
-            raise ToolError(UPSTREAM_ERROR) from None
+        async with httpx.AsyncClient(
+            timeout=settings["timeout"], follow_redirects=False,
+            trust_env=False, headers={"Authorization": f"Bearer {api_key}"},
+        ) as client:
+            response = await client.post(
+                f"{base_url}/v1/default/banks/{bank}/{path}", json=payload,
+            )
+            response.raise_for_status()
+            result = response.json()
         if not isinstance(result, dict):
             raise ToolError(UPSTREAM_ERROR)
         return result
+
+    async def read(bank, path, payload):
+        try:
+            return await post(bank, path, payload)
+        except upstream_errors:
+            raise ToolError(UPSTREAM_ERROR) from None
 
     @hub.tool
     async def hindsight_recall_dev(
@@ -195,7 +215,7 @@ def register(hub, policy, spec, api_key, *, denied):
         payload = _search_payload(query, budget, max_tokens, repo)
         payload.update(types=["observation", "world", "experience"],
                        include={"source_facts": {"max_results": 20}})
-        response = await post(dev_bank, "memories/recall", payload)
+        response = await read(dev_bank, "memories/recall", payload)
         result = {"bank": dev_bank, "provenance_note": DEV_NOTE,
                   "results": response.get("results", [])}
         if "source_facts" in response:
@@ -209,7 +229,7 @@ def register(hub, policy, spec, api_key, *, denied):
     ) -> dict:
         """Synthesize an answer from coding-agent notes in the dev bank."""
         payload = _search_payload(query, budget, max_tokens, repo)
-        response = await post(dev_bank, "reflect", payload)
+        response = await read(dev_bank, "reflect", payload)
         return _without_diagnostics({
             "bank": dev_bank, "synthesis": True,
             "provenance_note": REFLECT_NOTE,
@@ -235,11 +255,15 @@ def register(hub, policy, spec, api_key, *, denied):
                             "letters, digits, or underscores in each part")
 
         slug = _repo_slug(repo)
+        if any(char not in "\n\t" and unicodedata.category(char) in ("Cc", "Cf")
+               for char in content):
+            raise ToolError("content contains a forbidden control or format "
+                            "character")
         content = content.strip()
         limit = settings["max_content_chars"]
         if not 0 < len(content) <= limit:
             raise ToolError(f"content must contain 1 to {limit} characters")
-        if any(line.lstrip().casefold().startswith(prefixes)
+        if any(_normalize_speaker_prefix(line).startswith(prefixes)
                for line in content.splitlines()):
             raise ToolError("content contains a forbidden speaker prefix")
         try:
@@ -263,21 +287,33 @@ def register(hub, policy, spec, api_key, *, denied):
         audit_id = secrets.token_hex(12)
         day = dt.datetime.fromtimestamp(now, dt.UTC).strftime("%Y%m%d")
         document_id = f"hub-{agent}-{day}-{secrets.token_hex(8)}"
-        tags = [f"agent:{harness}", f"host:{host}", f"repo:{slug}"]
+        tags = [f"agent:{harness}", f"host:{host}", "role:coding",
+                f"repo:{slug}"]
         scopes = [["repo:*"]]
         metadata.update(source=agent, via="agent-hub", audit_id=audit_id,
                         content_sha256=digest)
-        response = await post(dev_bank, "memories", {"items": [{
+        payload = {"async": True, "items": [{
             "content": content, "document_id": document_id,
             "context": f"note saved by the coding agent {harness.capitalize()} "
                        f"on {host.capitalize()}, repository {slug}",
             "tags": tags, "observation_scopes": scopes, "metadata": metadata,
-        }]})
-        policy.audit.write(
-            agent=agent, method="hindsight/retain", decision="allow",
+        }]}
+        audit_fields = dict(
+            agent=agent, method="hindsight/retain",
             bank=dev_bank, document_id=document_id, content_sha256=digest,
             repo=slug, audit_id=audit_id, **policy.grant_audit_fields(grant),
         )
+        policy.audit.write(decision="attempt", **audit_fields)
+        completion = {"decision": "allow"}
+        try:
+            response = await post(dev_bank, "memories", payload)
+        except BaseException as exc:
+            completion = {"decision": "error", "error": type(exc).__name__}
+            if isinstance(exc, upstream_errors):
+                raise ToolError(UPSTREAM_ERROR) from None
+            raise
+        finally:
+            policy.audit.write(**completion, **audit_fields)
         operation_id = response.get("operation_id")
         return {"stored": True, "bank": dev_bank, "document_id": document_id,
                 "tags": tags, "observation_scopes": scopes,
@@ -291,7 +327,7 @@ def register(hub, policy, spec, api_key, *, denied):
         """Recall observations from the shared bank."""
         payload = _search_payload(query, budget, max_tokens)
         payload["types"] = ["observation"]
-        response = await post(shared_bank, "memories/recall", payload)
+        response = await read(shared_bank, "memories/recall", payload)
         results = response.get("results", [])
         if not isinstance(results, list):
             raise ToolError(UPSTREAM_ERROR)

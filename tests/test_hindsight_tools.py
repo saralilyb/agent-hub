@@ -3,6 +3,7 @@
 import asyncio
 import datetime as dt
 import json
+import os
 import re
 import socket
 from contextlib import asynccontextmanager
@@ -68,7 +69,7 @@ def config(tmp_path, monkeypatch):
 
 @pytest.fixture
 def proxy(monkeypatch):
-    stub = SimpleNamespace(calls=[], error=None)
+    stub = SimpleNamespace(calls=[], error=None, on_request=None)
     observations = [{**item, "chunks": ["raw chunk"]} for item in FINDINGS]
     facts = {name: {**item, "trace": "raw trace"}
              for name, item in SOURCE_FACTS.items()}
@@ -80,6 +81,8 @@ def proxy(monkeypatch):
         assert request.url.path.startswith(base)
         path = request.url.path.removeprefix(base)
         stub.calls.append((path, json.loads(request.content)))
+        if stub.on_request is not None:
+            stub.on_request()
         if stub.error is not None:
             if isinstance(stub.error, Exception):
                 raise stub.error
@@ -192,6 +195,12 @@ def test_required_config(config, setting):
         hub.validate_config(config)
 
 
+def test_dev_and_shared_banks_must_differ(config):
+    config["hindsight"]["dev_bank"] = "shared"
+    with pytest.raises(ValueError, match="dev_bank and shared_bank"):
+        hub.validate_config(config)
+
+
 def test_namespace_and_read_only_validation(config):
     config["upstreams"] = {"hindsight": {"url": "http://127.0.0.1:1/mcp"}}
     with pytest.raises(ValueError, match="conflicts with"):
@@ -244,15 +253,15 @@ def test_key_references_and_redaction(config, tmp_path, monkeypatch):
     monkeypatch.delenv("MISSING_HINDSIGHT_TEST_VARIABLE", raising=False)
     assert hub._hindsight_key(missing_env, required=False) is None
 
-    path = tmp_path / "proxy.key"
+    path = tmp_path / "key-fixture"
     ref["api_key"] = f"file:{path}"
     assert hub.secret_literals(config) == []
     with pytest.raises(ValueError, match="api_key file is missing"):
         hub.build(config)
     path.write_text(" \tfile-example/key\n")
-    for mode in (0o640, 0o604):
+    for mode in (0o640, 0o604, 0o620, 0o602, 0o610, 0o601):
         path.chmod(mode)
-        with pytest.raises(ValueError, match="unreadable by group or other"):
+        with pytest.raises(ValueError, match="no group or other permissions"):
             hub.build(config)
     path.chmod(0o600)
     assert hub.secret_literals(config) == []
@@ -262,17 +271,33 @@ def test_key_references_and_redaction(config, tmp_path, monkeypatch):
     path.write_text("line-one\r\nline-two\n")
     with pytest.raises(ValueError, match="single-line"):
         hub.build(config)
-    symlink = tmp_path / "link.key"
+    symlink = tmp_path / "key-fixture-link"
     symlink.symlink_to(path)
     ref["api_key"] = f"file:{symlink}"
     with pytest.raises(ValueError, match="cannot read api_key file"):
         hub.build(config)
 
 
+def test_key_file_requires_root_or_effective_user_owner(tmp_path, monkeypatch):
+    path = tmp_path / "key-fixture"
+    path.touch(mode=0o600)
+    fstat = os.fstat
+
+    def other_owner(fd):
+        fields = list(fstat(fd))
+        fields[4] = os.geteuid() + 1  # st_uid in the stat_result sequence.
+        return os.stat_result(fields)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(hindsight_tools.os, "fstat", other_owner)
+        with pytest.raises(ValueError, match="owned by root or the effective"):
+            hindsight_tools.resolve_api_key(f"file:{path}", None, required=True)
+
+
 def test_retain_payload_receipt_and_rejections(config, proxy):
     config["hindsight"].update(
         max_content_chars=100, retains_per_agent_per_hour=1,
-        forbid_speaker_prefixes=["User:", "Assistant ("],
+        forbid_speaker_prefixes=[" > **User ：", "Assistant ("],
     )
     server = hub.build(config)
     policy = policy_for(server)
@@ -303,6 +328,16 @@ def test_retain_payload_receipt_and_rejections(config, proxy):
                 ({"content": "a" * 101}, "content must contain"),
                 ({"content": "note\n   aSSIStant (quoted)"}, "speaker prefix"),
                 ({"content": "\tUSER: quoted"}, "speaker prefix"),
+                ({"content": "\t- User:"}, "speaker prefix"),
+                ({"content": "> User:"}, "speaker prefix"),
+                ({"content": "**User:**"}, "speaker prefix"),
+                ({"content": "User :"}, "speaker prefix"),
+                ({"content": "User："}, "speaker prefix"),
+                ({"content": "\u200bUser:"}, "control or format character"),
+                ({"content": "Us\u200ber:"}, "control or format character"),
+                ({"content": "\x00User:"}, "control or format character"),
+                ({"content": "\rnote"}, "control or format character"),
+                ({"content": "note\u202e"}, "control or format character"),
                 ({"repo": "../workspace"}, "repository slug"),
                 ({"evidence": "abc\rxyz"}, "evidence must be one line"),
                 ({"claimed_model": "x\ny"}, "claimed_model must be one line"),
@@ -316,7 +351,8 @@ def test_retain_payload_receipt_and_rejections(config, proxy):
             receipt = (await connection.call_tool(RETAIN, arguments)).data
             audit_id = receipt["audit_id"]
             document_id = receipt["document_id"]
-            tags = ["agent:worker", "host:workstation", "repo:engine.core"]
+            tags = ["agent:worker", "host:workstation", "role:coding",
+                    "repo:engine.core"]
             assert re.fullmatch(r"[a-f0-9]{24}", audit_id)
             assert re.fullmatch(
                 rf"hub-{WRITER}-20270102-[a-f0-9]{{16}}", document_id)
@@ -326,7 +362,7 @@ def test_retain_payload_receipt_and_rejections(config, proxy):
                 "content_sha256": _sha(CONTENT), "audit_id": audit_id,
                 "operation_id": "operation-1",
             }
-            assert proxy.calls == [("dev/memories", {"items": [{
+            assert proxy.calls == [("dev/memories", {"async": True, "items": [{
                 "content": CONTENT, "document_id": document_id,
                 "context": "note saved by the coding agent Worker on "
                            "Workstation, repository engine.core",
@@ -339,15 +375,17 @@ def test_retain_payload_receipt_and_rejections(config, proxy):
                              "claimed_worker": "worker-2",
                              "claimed_session": "session-3"},
             }]})]
-            event, = [event for event in policy.audit.read_tail()
+            events = [{k: v for k, v in event.items() if k != "ts"}
+                      for event in policy.audit.read_tail()
                       if event["method"] == "hindsight/retain"]
-            assert {k: v for k, v in event.items() if k != "ts"} == {
+            audit_fields = {
                 "agent": WRITER, "method": "hindsight/retain",
-                "decision": "allow",
                 "bank": "dev", "document_id": document_id,
                 "content_sha256": _sha(CONTENT), "repo": "engine.core",
                 "audit_id": audit_id,
             }
+            assert events == [audit_fields | {"decision": decision}
+                              for decision in ("attempt", "allow")]
 
             timestamp += 3599
             with pytest.raises(ToolError, match="hourly limit"):
@@ -464,6 +502,53 @@ def test_upstream_errors_are_masked(config, proxy, caplog, error):
     assert KEY not in caplog.text
 
 
+@pytest.mark.parametrize(("error", "error_type"), [
+    (httpx.ReadTimeout(KEY), "ReadTimeout"),
+    (httpx.Response(500, text=KEY), "HTTPStatusError"),
+])
+def test_retain_audits_before_post_and_after_failure(
+        config, proxy, error, error_type):
+    proxy.error = error
+    server = hub.build(config)
+    audit = policy_for(server).audit
+    seen_before_post = []
+
+    def retain_events():
+        return [{k: v for k, v in event.items() if k != "ts"}
+                for event in audit.read_tail()
+                if event["method"] == "hindsight/retain"]
+
+    def capture_audit():
+        seen_before_post.extend(retain_events())
+
+    proxy.on_request = capture_audit
+
+    async def run():
+        async with mcp(server) as url, client(url, WRITER) as connection:
+            with pytest.raises(ToolError, match="^Hindsight request failed$"):
+                await connection.call_tool(
+                    RETAIN, {"content": CONTENT, "repo": "engine"},
+                )
+
+    asyncio.run(run())
+    (path, payload), = proxy.calls
+    assert path == "dev/memories"
+    assert payload["async"] is True
+    item, = payload["items"]
+    attempt = {
+        "agent": WRITER, "method": "hindsight/retain", "decision": "attempt",
+        "bank": "dev", "repo": "engine", "document_id": item["document_id"],
+        "content_sha256": _sha(CONTENT),
+        "audit_id": item["metadata"]["audit_id"],
+    }
+    assert seen_before_post == [attempt]
+    assert retain_events() == [
+        attempt, attempt | {"decision": "error", "error": error_type},
+    ]
+    log = audit.path.read_text()
+    assert CONTENT not in log and KEY not in log
+
+
 def test_watch_grants_shared_read_and_audits_temporary_retain(
         config, proxy, watch, tmp_path):
     config["approvals"] = {"host": "127.0.0.1", "port": 18800,
@@ -535,9 +620,11 @@ def test_watch_grants_shared_read_and_audits_temporary_retain(
             events = policy.audit.read_tail()
             assert any(e.get("tool") == SHARED
                        and e.get("grant_id") == read_grant for e in events)
-            event, = [e for e in policy.audit.read_tail()
+            events = [e for e in policy.audit.read_tail()
                       if e["method"] == "hindsight/retain"]
-            assert event["grant_id"] == write_grant
+            assert [(e["decision"], e["grant_id"]) for e in events] == [
+                ("attempt", write_grant), ("allow", write_grant),
+            ]
 
     asyncio.run(run())
     assert len(proxy.calls) == 2
