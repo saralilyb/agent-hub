@@ -52,6 +52,7 @@ import logging  # noqa: E402
 import math  # noqa: E402
 import re  # noqa: E402
 import signal  # noqa: E402
+import stat  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
 import threading  # noqa: E402
@@ -116,7 +117,10 @@ HUB_KEYS = {
     "external_url",
 }
 STATUS_KEYS = {"user", "password"}
-UPSTREAM_KEYS = {"url", "headers", "auth", "callback_port", "scopes"}
+UNIX_KEYS = {"unix_socket", "socket_uid", "bearer_file"}
+UPSTREAM_KEYS = UNIX_KEYS | {
+    "url", "headers", "auth", "callback_port", "scopes",
+}
 GROUP_KEYS = {"allow", "groups", "access"}
 AGENT_KEYS = {"token_sha256", "groups", "allow", "expires", "read_only",
               "requestable_groups", "disabled"}
@@ -414,6 +418,26 @@ def _validate_upstreams(config):
         _check_keys(owner, spec, UPSTREAM_KEYS)
         if not isinstance(spec.get("url"), str):
             raise ValueError(f"{owner} needs a url")
+        if UNIX_KEYS.intersection(spec):
+            if set(spec) != {"url"} | UNIX_KEYS:
+                raise ValueError(
+                    f"{owner} needs url, unix_socket, socket_uid and "
+                    "bearer_file only"
+                )
+            uid = spec["socket_uid"]
+            if type(uid) is not int or uid < 0:
+                raise ValueError(f"{owner} needs an integer socket_uid")
+            if not re.fullmatch(r"http://127[.]0[.]0[.]1:[0-9]{1,5}/mcp",
+                                spec["url"]) or not urlsplit(spec["url"]).port:
+                raise ValueError(f"{owner} needs a loopback HTTP MCP url")
+            for key in ("unix_socket", "bearer_file"):
+                path = spec[key]
+                if (not isinstance(path, str) or "\0" in path
+                        or not path.startswith("/") or path.startswith("//")
+                        or ".." in Path(path).parts or not Path(path).name
+                        or str(Path(path)) != path):
+                    raise ValueError(f"{owner} needs an absolute {key} path")
+            continue
         headers = spec.get("headers", {})
         if not isinstance(headers, dict) or not all(
             isinstance(v, str) for v in headers.values()
@@ -1438,6 +1462,66 @@ class UpstreamGate(Middleware):
             raise
 
 
+def _private_bearer(path):
+    """Read a private bearer without following links or blocking on FIFOs."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077):
+            raise ValueError("expected a private, Hub-owned bearer file")
+        raw = os.read(fd, 512)
+    finally:
+        os.close(fd)
+    if not re.fullmatch(rb"[A-Za-z0-9_-]{43}\n?", raw):
+        raise ValueError("expected a 32-byte base64url bearer without padding")
+    token = raw.rstrip(b"\n").decode("ascii")
+    REDACTOR.add(token)
+    return token
+
+
+def _check_socket(path, uid):
+    # Reject symlinked or replaceable directories, including ancestors.
+    # A root-owned sticky temp directory may contain a private directory.
+    for folder in reversed(path.parents):
+        info = folder.lstat()
+        sticky = (folder != path.parent and info.st_uid == 0
+                  and info.st_mode & stat.S_ISVTX)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, uid)
+                or (info.st_mode & 0o022 and not sticky)):
+            raise ValueError("expected a protected Unix socket directory")
+    if info.st_uid != uid:
+        raise ValueError("unexpected socket directory owner")
+    info = path.lstat()
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != uid:
+        raise ValueError("unexpected upstream socket type or owner")
+
+
+def _unix_transport(spec):
+    """Use the URL only for HTTP framing. Never fall back to a TCP listener."""
+    import httpx2
+
+    path = Path(spec["unix_socket"])
+
+    def make_client(**kwargs):
+        # The dedicated directory is controlled by the upstream account.
+        # A missing socket is normal while a login service is stopped.
+        _check_socket(path, spec["socket_uid"])
+        token = _private_bearer(spec["bearer_file"])
+        kwargs["headers"] = {"Authorization": f"Bearer {token}"}
+        kwargs["follow_redirects"] = False
+        kwargs.setdefault("timeout", httpx2.Timeout(30, read=300))
+        return httpx2.AsyncClient(
+            transport=httpx2.AsyncHTTPTransport(uds=str(path), trust_env=False),
+            trust_env=False,
+            **kwargs,
+        )
+
+    return StreamableHttpTransport(
+        spec["url"], httpx_client_factory=make_client
+    )
+
+
 def upstream_proxy(name, spec, store, client_name="agent-hub"):
     headers = {k: resolve_value(v) for k, v in spec.get("headers", {}).items()}
     url = resolve_value(spec["url"])
@@ -1458,7 +1542,10 @@ def upstream_proxy(name, spec, store, client_name="agent-hub"):
             provider_error_strategy="raise",
         )
         return proxy, shared
-    transport = StreamableHttpTransport(url, headers=headers)
+    if "unix_socket" in spec:
+        transport = _unix_transport(spec)
+    else:
+        transport = StreamableHttpTransport(url, headers=headers)
     # Never forward the agent's Authorization (its hub token) upstream, and
     # disable upstream-initiated roots, sampling, and elicitation callbacks.
     client = ProxyClient(

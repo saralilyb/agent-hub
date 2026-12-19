@@ -129,6 +129,28 @@ are on the hub listener and can be served through its TLS proxy.
 with a `callback_port` and optional `scopes`. Tools appear to agents as
 `NAME_tool`, so `NAME` must not contain `_`.
 
+For a local upstream that accepts HTTP over a Unix socket, use these four
+settings together. The URL supplies the HTTP host and MCP path. All requests
+use the socket, including reconnects. There is no TCP fallback, proxy lookup,
+redirect following or OAuth in this mode.
+
+```toml
+[upstreams.local]
+url = "http://127.0.0.1:8765/mcp"
+unix_socket = "/srv/local-mcp/server.sock"
+socket_uid = 501
+bearer_file = "/srv/agent-hub/config/local.token"
+```
+
+Set `socket_uid` to the account running the upstream. It must own the socket
+and its directory. Give the Hub account permission to traverse the directory
+and connect to the socket. Use absolute paths without symlinks or writable
+shared directories. The bearer file must be a regular file owned by the
+Hub account, mode 0600, holding 32 random bytes encoded as unpadded base64url.
+The transport reads it privately when connecting. Keep it out of client
+configuration. If the upstream is stopped, its tools are unavailable until
+it starts again.
+
 `scopes` decides what the hub's own grant at the upstream can do; it is
 not per agent. Without it, the hub requests every scope the server
 advertises. The design keeps the hub as the gate: grant the hub what any
