@@ -70,6 +70,22 @@ def location(home, cwd):
     return ""
 
 
+def working_directory(home, engine):
+    """macOS can withhold a name while exposing the directory's identity."""
+    try:
+        cwd = os.getcwd()
+    except PermissionError:
+        if engine != "codex":
+            return ""
+        from .service import registry_for
+
+        # Discovery can precede SessionStart. It cannot grant a call.
+        host = os.uname().nodename.split(".")[0].lower()
+        _, registry = registry_for(home, host)
+        return registry.unfiled_identity()
+    return location(home, cwd)
+
+
 def notify(home, message):
     """The two PostToolUse handlers can start in either order."""
     require(message["event"] == "PostToolUse")
@@ -152,7 +168,13 @@ def dispatch(home, engine, req):
         }
     elif method == "tools/list":
         available = []
-        if location(home, os.getcwd()):
+        try:
+            visible = working_directory(home, engine)
+        except Exception:
+            # A missing, inaccessible or stale workspace is not fatal
+            # to this optional transport.
+            visible = False
+        if visible:
             available = [
                 tool
                 for tool in schemas()
@@ -170,7 +192,8 @@ def dispatch(home, engine, req):
                 message = antigravity.invocation(params, os.environ)
             else:
                 message = invocation(engine, params, os.environ)
-            message["cwd"] = location(home, os.getcwd())
+            message["cwd"] = working_directory(home, engine)
+            require(message["cwd"])
             response = exchange(home, message, 75)
             output = {
                 "content": [{"type": "text", "text": encode(response)}],

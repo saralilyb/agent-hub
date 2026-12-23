@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from memory_proxy.guards import TOKEN, checked, digest, require
 
 from .protocol import TOOLS, call_id, encode, normalize, uid
+from .workspaces import Directory
 
 ENGINES = ("codex", "claude", "antigravity")
 
@@ -24,6 +25,7 @@ class Ticket:
     poll_after: float = 0
     poll_until: float = 0
     step: int = -1
+    directory: object = None
 
     def matches(self, req):
         return (
@@ -58,6 +60,7 @@ class Context:
     seen: set = field(default_factory=set)
     io: object = field(default_factory=threading.Lock)
     probing: object = field(default_factory=threading.Lock)
+    directory: object = None
 
     def stop(self):
         self.turn = ""
@@ -121,11 +124,18 @@ class Broker:
             ready = filter_pending(ready)
         return self.backend.sweep(ready)
 
-    def _start(self, key, peer, space, source, now):
+    def _start(self, key, peer, space, source, now, cwd):
         # Unknown resumes and every explicit fork stay off. Persist hashes
         # only, so a restart cannot silently change a thread's audience.
         fingerprint = digest(space.record())
         require(source in ("startup", "resume"))
+        ctx = Context(peer, space, now + 4 * 3600)
+        if (
+            peer[0] == "codex"
+            and space.bank == "project-unfiled"
+            and not space.origin
+        ):
+            ctx.directory = Directory.observe(cwd)
         with self.backend.ledger.transaction() as db:
             if source == "startup":
                 added = db.execute(
@@ -141,12 +151,25 @@ class Broker:
                 require(existing == (fingerprint,))
         self._remove(key)
         if len(self.active) >= 512:
-            for old, ctx in list(self.active.items()):
-                if ctx.idle <= now:
+            for old, prior in list(self.active.items()):
+                if prior.idle <= now:
                     self._remove(old)
         require(len(self.active) < 512)
-        self.active[key] = Context(peer, space, now + 4 * 3600)
+        self.active[key] = ctx
         return {"registered": True}
+
+    def _witness(self, peer, key, req):
+        # Reject duplicates before touching the established conversation.
+        require(peer[0] == "codex" and req["event"] == "call")
+        with self.lock:
+            ctx = self.active.get(key)
+            require(ctx and ctx.peer == peer and ctx.directory)
+            require(ctx.turn and ctx.turn == uid(req["turn"]))
+            ticket = ctx.tickets.get(call_id(req["call"]))
+            require(ticket and not ticket.spent)
+            require(ticket.directory == ctx.directory)
+        require(ctx.directory.matches(req["cwd"]))
+        return ctx, ticket
 
     def _ticket(self, ctx, engine, req, now):
         method = req["tool"]
@@ -199,7 +222,10 @@ class Broker:
             if token in ctx.tickets:
                 ctx.stop()
                 require(False)
-            ctx.tickets[token] = Ticket(method, fingerprint, now + 90)
+            ticket = Ticket(method, fingerprint, now + 90)
+            if ctx.directory and req["cwd"] == ctx.directory.path:
+                ticket.directory = Directory.observe(req["cwd"])
+            ctx.tickets[token] = ticket
         else:
             require(name == "PostToolUse")
             ticket = ctx.tickets[token]
@@ -287,20 +313,40 @@ class Broker:
         require(engine in ENGINES and pid > 1 and birth > 0)
         name = req["event"]
         key = digest([engine, uid(req["session"])])
+        witnessed = proof = None
+        cwd = req["cwd"]
+        if isinstance(cwd, dict):
+            witnessed, proof = self._witness(peer, key, req)
+            cwd = witnessed.directory.path
         try:
-            space = self.registry.lookup(req["cwd"])
+            space = self.registry.lookup(cwd)
             if name in ("SessionStart", "UserPromptSubmit", "call"):
                 space.verify()
         except Exception:
             with self.lock:
-                if key in self.active and self.active[key].peer == peer:
+                ctx = self.active.get(key)
+                if (
+                    ctx
+                    and ctx.peer == peer
+                    and (
+                        not witnessed
+                        or (
+                            witnessed is ctx
+                            and ctx.tickets.get(req["call"]) is proof
+                            and not proof.spent
+                        )
+                    )
+                ):
                     self._remove(key)
             raise
         with self.lock:
             now = self.clock()
             if name == "SessionStart":
-                return self._start(key, peer, space, req["source"], now)
+                return self._start(key, peer, space, req["source"], now, cwd)
             ctx = self.active[key]
+            if witnessed:
+                require(ctx is witnessed)
+                require(ctx.tickets.get(req["call"]) is proof)
             require(ctx.peer == peer)
             if name == "SessionEnd" or space != ctx.workspace:
                 self._remove(key)
@@ -340,7 +386,19 @@ class Broker:
                 and time.monotonic() < deadline
             )
 
+        def authorized():
+            if witnessed:
+                try:
+                    require(witnessed.directory.matches(req["cwd"]))
+                    require(self.registry.lookup(cwd) == space)
+                    space.verify()
+                except Exception:
+                    return False
+            return current()
+
         with ctx.io:
+            # A slow earlier call can outlast a directory or Git change.
+            require(authorized())
             with self.lock:
                 require(current())
                 session = ctx.session
@@ -356,9 +414,10 @@ class Broker:
                     self.clock() + deadline - time.monotonic(),
                 )
             output = self.backend.execute(
-                session, action, args, Authorization(current, until)
+                session, action, args, Authorization(authorized, until)
             )
             space.verify()
+            require(authorized())
             with self.lock:
                 require(current() and session is ctx.session)
                 ticket.result = digest(encode(output))

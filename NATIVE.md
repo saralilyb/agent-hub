@@ -203,6 +203,26 @@ on each Mac as its own bank. Do not register the home directory. Unknown
 repositories inside this directory remain excluded. This bank has a
 broader audience across topics. Use the private prefix for sensitive work.
 
+On macOS, a process may have permission to inspect its current directory
+without being able to obtain its name. If Codex encounters that specific
+error, the MCP transport checks numeric identities for the current
+directory and up to two parents. Only an exact match to the registered
+non-Git project-unfiled root permits discovery. This covers the usual
+date and conversation subdirectories. The check never lists directory
+contents or accepts an environment-supplied path. Missing evidence or
+an unverified Git boundary disables this route.
+
+Discovery can finish before startup and grants no access on its own.
+For each such call, the broker matches the local device and inode with
+the exact path from the signed startup and pre-tool hooks on that thread.
+It rechecks Git boundaries, the workspace and the unused turn-specific
+ticket. The observed path stays in memory for that local context.
+
+The registered hooks and MCP transport can be pinned to separate
+compatible releases. When updating only the MCP transport and broker,
+preserve reviewed hook hashes, verify the on-disk command fragments and
+exercise the exact combination on each host.
+
 ### Authority and limits
 
 On Yuu, the local broker checks the signed parent, registered worktree,
@@ -246,11 +266,13 @@ bindings. A foreground lookup never waits for a readiness probe.
 
 1. Verify signed source and reviewed client and broker digests on each
    host. The original hook release can coexist with a later broker that
-   preserves the wire protocol. Keep both snapshots. Generate hook and MCP
-   commands from the **client** entry. Check the exact files, permissions,
-   trust hashes and the existing guard on each Mac. A changed client
-   digest requires renewed command review. A broker change still needs
-   a signed review and an end-to-end compatibility check.
+   preserves the wire protocol. Keep both snapshots. Generate hooks from
+   their reviewed release. If Codex needs the directory identity check,
+   generate its MCP command from the matching broker release. Other MCP
+   clients can keep the original release. Check the exact files,
+   permissions, trust hashes and existing guard on each Mac. Changing a
+   hook requires renewed command review. A broker or transport change
+   still needs signed source and an end-to-end compatibility check.
 2. Use each Mac's own `Workspace.identify(...).record()` values. Never
    copy device or inode fields between Macs. Confirm registered roots,
    common Git directories, expected origins and matching
