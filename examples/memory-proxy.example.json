@@ -1,0 +1,19 @@
+{
+  "retains_per_hour": 10,
+  "service_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+  "reviewed_banks": {
+    "project-example": "2000-01-01T00:00:00+00:00"
+  },
+  "issuers": {
+    "2222222222222222222222222222222222222222222222222222222222222222": {
+      "principal": "codex-workstation",
+      "host": "workstation",
+      "launcher": "cli",
+      "engine": "codex",
+      "bank": "project-example",
+      "live": true,
+      "write": true,
+      "expires": 1
+    }
+  }
+}

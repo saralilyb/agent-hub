@@ -9,6 +9,12 @@ The Python hub runs on [FastMCP](https://gofastmcp.com), on the machine
 where agents run or on a host they reach over a private network. An
 optional approval flow uses the companion iPhone and Apple Watch apps.
 
+For Hindsight in ordinary Codex, Claude Code and Antigravity sessions
+on Athena, see [Native project memory](NATIVE.md). The per-user adapter
+shares the authorization proxy's key loader and adds a private Unix
+socket. The [separate terminal launcher](MEMORY.md) uses an optional
+Hub protocol and has its own release process.
+
 ## Why
 
 Without a hub, every agent holds every credential, and each agent decides

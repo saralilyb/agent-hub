@@ -123,7 +123,7 @@ UPSTREAM_KEYS = UNIX_KEYS | {
 }
 GROUP_KEYS = {"allow", "groups", "access"}
 AGENT_KEYS = {"token_sha256", "groups", "allow", "expires", "read_only",
-              "requestable_groups", "disabled"}
+              "requestable_groups", "disabled", "memory_banks"}
 
 log = logging.getLogger("agent-hub")
 
@@ -391,6 +391,11 @@ def _check_tool_names(owner, tools, config):
             if "hindsight" not in config:
                 raise ValueError(f"{owner} allows {tool!r}, which needs "
                                  "[hindsight]")
+            option = ("context_key" if tool in hindsight_tools.BOUND
+                      else "api_key")
+            if option not in config["hindsight"]:
+                raise ValueError(f"{owner} allows {tool!r}, which needs "
+                                 f"[hindsight] {option}")
             continue
         if "_" not in tool:
             raise ValueError(
@@ -467,9 +472,8 @@ def _validate_groups(config):
         tools = expand_groups(groups, [gname])
         _check_tool_names(owner, tools, config)
         if access == "read":
-            if hindsight_tools.RETAIN in tools:
-                raise ValueError(f"read {owner} allows write tool "
-                                 f"{hindsight_tools.RETAIN}")
+            for name in sorted(tools & hindsight_tools.WRITES):
+                raise ValueError(f"read {owner} allows write tool {name}")
             for nested in spec.get("groups", []):
                 if groups.get(nested, {}).get("access") != "read":
                     raise ValueError(
@@ -524,6 +528,9 @@ def _validate_agents(config):
             | set(spec.get("allow", []))
         )
         _check_tool_names(owner, tools, config)
+        hindsight_tools.validate_binding(
+            owner, spec, tools, expand_groups(groups, requestable),
+        )
         if spec.get("read_only"):
             extra = sorted(tools - reads)
             if extra:
@@ -608,7 +615,7 @@ def secret_literals(config):
     if literal(hub.get("status", {}).get("password")):
         found.append("[hub.status] password")
     if "hindsight" in config:
-        _hindsight_key(config["hindsight"], required=False)
+        _hindsight_keys(config["hindsight"], required=False)
     for name, spec in config.get("upstreams", {}).items():
         for header, value in spec.get("headers", {}).items():
             if literal(value):
@@ -617,6 +624,21 @@ def secret_literals(config):
         if urlsplit(url).query and literal(url):
             found.append(f"upstream {name!r} url query")
     return found
+
+
+def _hindsight_keys(spec, *, required=True):
+    keys = {
+        name: _hindsight_key({"api_key": spec[name]}, required=required)
+        for name in ("api_key", "context_key") if name in spec
+    }
+    if (keys.get("context_key") is not None and
+            keys["context_key"] == keys.get("api_key")):
+        raise ValueError("Hindsight proxy keys must be distinct")
+    if keys.get("context_key") is not None and not re.fullmatch(
+        "[a-f0-9]{64}", keys["context_key"]
+    ):
+        raise ValueError("context_key must be 64 lowercase hex characters")
+    return keys
 
 
 def _hindsight_key(spec, *, required=True):
@@ -954,6 +976,10 @@ class Policy(Middleware):
 
     def update(self, allow_map, reads, *, agents=None, groups=None):
         self.allow = {n: set(tools) for n, tools in allow_map.items()}
+        self.memory_banks = {
+            name: tuple(s.get("memory_banks", ()))
+            for name, s in (agents or {}).items()
+        }
         self.reads = set(reads)
         self.read_only_agents = {
             agent for agent, spec in (agents or {}).items()
@@ -1947,8 +1973,14 @@ def build(config, *, config_path=None, approvals=None):
 
     if "hindsight" in config:
         hindsight = config["hindsight"]
-        hindsight_tools.register(hub, policy, hindsight,
-                                 _hindsight_key(hindsight), denied=DENIED)
+        keys = _hindsight_keys(hindsight)
+        if "api_key" in keys:
+            hindsight_tools.register(hub, policy, hindsight, keys["api_key"],
+                                     denied=DENIED)
+        if "context_key" in keys:
+            hindsight_tools.register_bound(
+                hub, policy, hindsight, keys["context_key"], denied=DENIED,
+            )
     hub.add_middleware(policy)
     status_route(hub, config, policy)
     hub.reload_policy = reload_policy
