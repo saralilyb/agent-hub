@@ -7,6 +7,17 @@ from pathlib import Path
 from memory_proxy.guards import BANK, checked, fields, require
 from memory_proxy.roots import canonical, git
 
+DOTFILES = "ssh://gothub/dotfiles.git"
+DOTFILES_YUU = "ssh://sara@sara.gothub.org:2238/dotfiles.git"
+GOTSYS = "ssh://sara@sara.gothub.org:2238/gotsys.git"
+
+
+def project_origin(remote):
+    """Only these exact flat URLs are approved for native use."""
+    if remote in (DOTFILES, DOTFILES_YUU, GOTSYS):
+        return remote
+    return canonical(remote)
+
 
 @dataclass(frozen=True)
 class Workspace:
@@ -61,13 +72,8 @@ class Workspace:
                 == remote
             )
             require(git(root, "remote", "get-url", "--all", "origin") == remote)
-            # Preserve the managed flat alias exactly, without broadening
-            # accepted origins for any other project or the CLI launcher.
-            origin = (
-                remote
-                if remote == "ssh://gothub/dotfiles.git"
-                else canonical(remote)
-            )
+            # Keep the exact flat URL pinned locally, even across Macs.
+            origin = project_origin(remote)
             directory = str(common)
         else:
             require(not any(os.path.lexists(p / ".git") for p in root.parents))
@@ -85,38 +91,54 @@ class Workspace:
 class Registry:
     def __init__(self, records, banks):
         self.entries = {}
+        self.physical = set()
         audiences = {}
+        checkouts = {}
         require(isinstance(records, list) and records)
         for record in records:
             fields(record, *Workspace.__annotations__)
             item = Workspace(**dict(record, root=Path(record["root"])))
             root = item.root
+            location = item.device, item.inode
             require(
                 root.is_absolute()
                 and ".." not in root.parts
                 and root not in self.entries
+                and location not in self.physical
                 and item.bank in banks
                 and checked(item.bank, BANK).startswith("project-")
-                and not any(
-                    p.is_relative_to(root) or root.is_relative_to(p)
-                    for p in self.entries
-                )
             )
-            key = (item.origin, item.gitdir) if item.origin else str(root)
+            # Only separately pinned Git roots can split an enrolled tree.
+            for parent, space in self.entries.items():
+                if root.is_relative_to(parent):
+                    require(item.origin and item.gitdir)
+                if parent.is_relative_to(root):
+                    require(space.origin and space.gitdir)
+            key = item.origin or str(root)
             require(audiences.setdefault(item.bank, key) == key)
-            require(len(audiences) == len(set(audiences.values())))
+            common = item.gitdir if item.origin else str(root)
+            require(checkouts.setdefault(common, item.bank) == item.bank)
             self.entries[root] = item
+            self.physical.add(location)
+        self.by_depth = sorted(
+            self.entries, key=lambda path: len(path.parts), reverse=True
+        )
 
     def lookup(self, name):
         path = Path(name)
         require(path.is_absolute() and ".." not in path.parts)
-        for root, item in self.entries.items():
+        # Never fall through to a broader bank if this pin goes stale.
+        for root in self.by_depth:
             if path.is_relative_to(root):
                 require(
                     path.is_dir() and str(path.resolve(strict=True)) == name
                 )
                 while path != root:
                     require(not os.path.lexists(path / ".git"))
+                    # A renamed registered directory must not inherit its
+                    # parent's bank even if its Git marker is also gone.
+                    st = path.stat()
+                    require((st.st_dev, st.st_ino) not in self.physical)
                     path = path.parent
-                return item
+                return self.entries[root]
         require(False)

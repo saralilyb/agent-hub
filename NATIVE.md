@@ -45,7 +45,7 @@ histories have independent lifetimes.
 
 | Check | Behavior |
 |---|---|
-| Workspace | Exact registered directory, owner, device and inode. Git roots require a matching canonical origin, common Git directory and worktree. Nested repositories, links and unregistered checkouts fail closed. |
+| Workspace | Exact registered directory, owner, device and inode. Git roots require a matching canonical origin, common Git directory and worktree. A separately registered nested Git root takes precedence. Other nested repositories, links and unregistered checkouts fail closed. |
 | Client | The kernel audit token, interpreter image, parent PID, creation time, path, team and signing identifier bind both hook and MCP calls. A same-user operator can run an approved client. This check cannot authenticate a human or protect against a hostile account owner. |
 | Conversation | Fresh startup or a witnessed resume on the same workspace. A new audience always needs an empty thread. A fork may have copied native context before the hook runs. Delegated contexts, unknown resumes and Codex batch triggers are ineligible. |
 | Operation | Per-turn, one-use pre-hook ticket bound to arguments, tool and native ID. Claude joins on the tool use ID. Antigravity requires a single pending match and cannot write. Client registrations and guidance alone never grant access. |
@@ -102,7 +102,8 @@ are owner-only. Keep data files and the Unix socket at mode 0600.
 |---|---|
 | `policy.json` | Host, registered `Workspace.record()` objects, bank names and the exact write-enabled engine list. |
 | `roots.json` | Same absolute root list for local visibility filtering. The broker rechecks identity. |
-| `approved/<bank>.json` | Bank creation pin. The initial operator-only `.enroll` request and exclusive `.attempt` marker prevent an automatic second upsert. |
+| `yuu-projects.json` | Optional operator inventory of Git projects present only on Yuu. It grants no local checkout or client access. |
+| `approved/<bank>.json` | Bank creation timestamp. Keep the operator-only `.enroll` request and exclusive `.attempt` marker. They prevent reassignment and automatic second upserts. |
 | `releases/<digest>/` | Reviewed, content-addressed Python runtime. The entry point runs under the system Python with `-I -B`. No checkout imports or package installation. |
 | `receipts.sqlite` | Session lifecycle, operation IDs, hashes, attribution, correction links and hashed native thread boundaries. Protect this metadata. |
 | `backup/` | Original launch definition, managed hook sources and hashes for checking changes. Full user authentication profiles are excluded. |
@@ -125,7 +126,10 @@ directory. Verify every installed file and reject symlinks. Changing the
 client digest changes the commands and requires a fresh Codex review.
 
 1. Check that the production service, backup, pins and legacy HTTP
-   protections are healthy. Quiesce active users before restarting the
+   protections are healthy. Verify that every local bank still has its
+   private `.enroll` request. Startup checks the project digest when
+   present and accepts the original local `{"create": "<bank>"}` format.
+   Use the bound format for new banks. Quiesce users before restarting the
    proxy. A restart cancels outstanding bindings and starts cleanup.
 2. Use `config.registration` and `config.mcp` for the target engine.
    Compare prior registrations exactly. For Codex and Claude,
@@ -174,6 +178,30 @@ Athena   local clients → private socket → broker        paired route
                                           same receipt ledger
                                          same pinned Hindsight bank
 ```
+
+### Project boundaries
+
+Inspect both working copies and their origins. A second clone can share a
+bank only when individually registered with the same origin. Worktrees of
+a common repository cannot be split across banks. Register each worktree
+explicitly. A nested registered Git root wins even when its pin is stale,
+so a failed verification cannot send that conversation to an outer bank.
+The two reviewed flat dotfiles transports share a pairing fingerprint.
+They keep different local pins. The separate gotsys URL has its own
+identity. No general SSH alias expansion is performed.
+
+For projects without an Athena checkout, use an owner-only
+`yuu-projects.json` on Athena. Each row contains exactly a project
+bank and its verified Git origin URL as `bank` and `origin`.
+Use `{"create": "<bank>", "project": "<digest>"}` for its matching
+one-time request. Keep both files for startup and cleanup. Only the
+separately approved role list enables remote use. Keep the inventory and
+creation pins even if reverting to local mode.
+
+For unfiled conversations, register a dedicated non-Git workspace
+on each Mac as its own bank. Do not register the home directory. Unknown
+repositories inside this directory remain excluded. This bank has a
+broader audience across topics. Use the private prefix for sensitive work.
 
 ### Authority and limits
 

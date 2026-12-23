@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 from memory_proxy import banks
-from memory_proxy.guards import Refused, fields, require
+from memory_proxy.guards import BANK, TOKEN, Refused, checked, fields, require
 from memory_proxy.ledger import Ledger
 from memory_proxy.server import unique, upstream_api
 
@@ -45,8 +45,19 @@ def create(path, data):
         os.fsync(handle.fileno())
 
 
-def enroll(home, registry, upstream):
+def existing(directory, bank, upstream):
+    """Permit cleanup after suspension without creating or granting banks."""
+    require(checked(bank, BANK).startswith("project-"))
+    row = read(directory / (bank + ".json"))
+    fields(row, bank)
+    require(isinstance(row[bank], str) and row[bank])
+    return banks.verify(upstream, bank, created_at=row[bank])
+
+
+def enroll(home, registry, upstream, *, extra=None):
     """An absent bank must have a one-time operator request to be created."""
+    from .remote import identity
+
     pins = {}
     directory = home / "approved"
     require(
@@ -55,11 +66,31 @@ def enroll(home, registry, upstream):
         and directory.stat().st_uid == os.geteuid()
         and not directory.stat().st_mode & 0o077
     )
-    for bank in sorted({space.bank for space in registry.entries.values()}):
+    local = {space.bank for space in registry.entries.values()}
+    extra = extra or {}
+    require(local.isdisjoint(extra))
+    for bank, project in extra.items():
+        require(checked(bank, BANK).startswith("project-"))
+        checked(project, TOKEN)
+        # A change of origin also requires an operator decision.
+        require(
+            read(directory / (bank + ".enroll"))
+            == {"create": bank, "project": project}
+        )
+    for space in registry.entries.values():
+        # The first local release used a plain creation request. Preserve
+        # it, but never discard a persisted project binding on promotion.
+        bank = space.bank
+        require(
+            read(directory / (bank + ".enroll"))
+            in (
+                {"create": bank},
+                {"create": bank, "project": identity(space)},
+            )
+        )
+    for bank in sorted(local | set(extra)):
         pin = directory / (bank + ".json")
         if not pin.exists():
-            pending = directory / (bank + ".enroll")
-            require(read(pending) == {"create": bank})
             for space in registry.entries.values():
                 if space.bank == bank:
                     space.verify()
@@ -70,9 +101,7 @@ def enroll(home, registry, upstream):
 
             created = banks.create(upstream, bank, before_put=mark)
             create(pin, created)
-        row = read(pin)
-        fields(row, bank)
-        pins.update(banks.verify(upstream, bank, created_at=row[bank]))
+        pins.update(existing(directory, bank, upstream))
     return pins
 
 
@@ -203,26 +232,48 @@ def serve_local(home, broker, identify, route=None):
 
 def attach(home, upstream, quick, route=None):
     from .peer import alive, identify
+    from .remote import projects, roles, standalone
 
     config, registry = registry_for(home, "athena")
     with contextlib.closing(Ledger(home / "receipts.sqlite")) as ledger:
         pins = enroll(home, registry, upstream)
+        for bank in ledger.sent_banks() - pins.keys():
+            pins.update(existing(home / "approved", bank, upstream))
         require(ledger.sent_banks() <= pins.keys())
+        paired = None
+        if route is not None:
+            try:
+                path = home / "yuu-projects.json"
+                rows = read(path) if os.path.lexists(path) else []
+                extra = standalone(registry, rows)
+                grants = read(home / "yuu-grants.json")
+                identities = projects(registry, grants, extra=extra)
+                keys = dict(roles(grants, identities, config["writes"]))
+                require(not route.excluded.intersection(keys))
+                selected = {k: v for k, v in extra.items() if k in identities}
+                if selected:
+                    pins.update(
+                        enroll(home, registry, upstream, extra=selected)
+                    )
+                paired = grants, identities
+            except Exception:
+                # A failed laptop deployment cannot disable local service.
+                print(
+                    "Remote project memory inactive",
+                    file=sys.stderr,
+                    flush=True,
+                )
         backend = Backend(ledger, upstream, config["host"], pins=pins)
         probe = Backend(ledger, quick, config["host"], pins=pins)
         broker = Broker(
             registry, backend, config["writes"], alive=alive, probe=probe
         )
-        if route is not None:
+        if paired is not None:
             try:
-                from .remote import projects
-
-                grants = read(home / "yuu-grants.json")
                 route.attach(
                     Backend(ledger, upstream, "yuu", pins=pins),
                     Backend(ledger, quick, "yuu", pins=pins),
-                    grants,
-                    projects(registry, grants),
+                    *paired,
                     config["writes"],
                 )
             except Exception:

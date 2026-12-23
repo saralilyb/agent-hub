@@ -25,11 +25,45 @@ from memory_proxy.guards import (
 
 from .broker import ENGINES
 from .protocol import TOOLS, normalize
+from .workspaces import DOTFILES, DOTFILES_YUU, project_origin
 
 PATH = "/memory/native/v1"
 
 
-def projects(registry, selection=None):
+def git_identity(origin):
+    """Only the two independently verified transports share an alias."""
+    return digest(["git", DOTFILES if origin == DOTFILES_YUU else origin])
+
+
+def identity(space):
+    return (
+        git_identity(space.origin)
+        if space.origin
+        else digest(["directory", str(space.root)])
+    )
+
+
+def standalone(registry, rows):
+    """Operator-only Git pins for projects without an Athena checkout."""
+    require(isinstance(rows, list) and len(rows) <= 256)
+    local = list(registry.entries.values())
+    banks = {space.bank for space in local}
+    identities = {git_identity(s.origin) for s in local if s.origin}
+    result = {}
+    for row in rows:
+        fields(row, "bank", "origin")
+        bank = checked(row["bank"], BANK)
+        require(bank.startswith("project-") and bank not in banks)
+        require(isinstance(row["origin"], str))
+        value = git_identity(project_origin(row["origin"]))
+        require(value not in identities)
+        banks.add(bank)
+        identities.add(value)
+        result[bank] = value
+    return result
+
+
+def projects(registry, selection=None, *, extra=None):
     """Pair pinned canonical repositories. Only explicit directory records
     with matching absolute paths may cover non-Git evidence on both Macs.
     """
@@ -38,15 +72,14 @@ def projects(registry, selection=None):
         require(isinstance(selection, list) and 0 < len(selection) <= 256)
         selected = {checked(row["bank"], BANK) for row in selection}
     result = {}
+    if extra:
+        require(selected is not None)
+        result.update({k: v for k, v in extra.items() if k in selected})
     for space in registry.entries.values():
         if selected is not None and space.bank not in selected:
             continue
         space.verify()
-        value = digest(
-            ["git", space.origin]
-            if space.origin
-            else ["directory", str(space.root)]
-        )
+        value = identity(space)
         require(result.setdefault(space.bank, value) == value)
     # Two separately registered clones can name distinct local banks.
     # Pairing by origin alone must refuse that ambiguous mapping.
