@@ -11,10 +11,14 @@ def main():
     sys.path.insert(0, str(root))
     action, *args = sys.argv[1:]
     home = root.parents[1]
-    if action == "proxy":
+    if action == "yuu" and not args:
+        from clients.native.service import yuu
+
+        yuu(home)
+    elif action in ("proxy", "proxy-with-yuu"):
         from clients.native.service import run
 
-        run(home, *args)
+        run(home, *args, linked=action == "proxy-with-yuu")
     elif action in ("hook", "mcp", "notify") and args in (
         ["codex"],
         ["claude"],

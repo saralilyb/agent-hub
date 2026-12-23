@@ -88,7 +88,7 @@ reopening a restored service. Avoid broad or prefix-based deletion.
 
 ## Operator guide
 
-The live service remains the user LaunchAgent `sh.slb.hindsight.authz`.
+The default service remains the user LaunchAgent `sh.slb.hindsight.authz`.
 It loads the installed HTTP handler and policy unchanged. The additional
 local endpoint is reachable only through the account's private socket.
 The privileged Hub process, device approvals, Hermes profiles and telemetry
@@ -122,7 +122,7 @@ git diff --cached --check
 Compare `clients.native.config.artifacts(source)` with the reviewed
 digest. Stage with `config.stage(source, home)` into a new private
 directory. Verify every installed file and reject symlinks. Changing the
-digest changes the commands and requires a fresh Codex review.
+client digest changes the commands and requires a fresh Codex review.
 
 1. Check that the production service, backup, pins and legacy HTTP
    protections are healthy. Quiesce active users before restarting the
@@ -138,7 +138,7 @@ digest changes the commands and requires a fresh Codex review.
    <stock-handler> <stock-policy> 127.0.0.1 18891`. Change only the
    program arguments of the expected user LaunchAgent. Verify the
    resulting PID, new private socket, upstream health and unchanged
-   unauthenticated denials. Do not add a new HTTP route.
+   unauthenticated denials. Plain proxy mode adds no HTTP route.
 4. Review each Codex command individually in `/hooks`. Confirm the existing
    secret guard, eight memory entries, full matcher, timeout, async mode,
    source and content digest. Verify both Codex engines. Start fresh
@@ -156,6 +156,108 @@ Leave unrelated hook trust and user settings intact. With the listener
 idle, restore the matching user LaunchAgent from its verified backup and
 check existing routes and callers. Re-review changed Codex commands. Keep
 banks and durable notes intact unless retirement is explicitly approved.
+
+## Pair a second Mac
+
+The default `proxy` mode remains local. **Dotfiles alone do not enroll a
+host.** The paired mode requires a separately approved deployment on each
+Mac. It reuses the existing private HTTPS listener. It does not need a
+new port, tunnel, broad Hindsight client or personal bank access.
+
+```text
+Yuu   signed agent → local hooks + MCP → private socket → local broker
+                                                            │
+                           one approved project operation over HTTPS
+                                                            │
+Athena   local clients → private socket → broker        paired route
+                                             └──────┬───────┘
+                                          same receipt ledger
+                                         same pinned Hindsight bank
+```
+
+### Authority and limits
+
+On Yuu, the local broker checks the signed parent, registered worktree,
+observed thread, turn, permission and argument-bound ticket. The first
+approved operation asks Athena to open a short-lived handle. The broker
+checks the returned role and project fingerprint before sending a topic
+or note. A lookup starts a separate Session on the same project bank.
+Git fingerprints derive from canonical origins. A non-Git pairing requires
+the same explicitly approved absolute directory on both machines. Verify
+each host's actual content and ownership independently. Neither a matching
+name nor a matching URL alone proves that a checkout is trustworthy.
+
+Athena authenticates a **scoped bearer** from Yuu's broker. It does not
+inspect Yuu's process table. The local account and the broker are trusted.
+Keychain keeps credentials out of dotfiles and profile JSON. It does not
+defend against arbitrary code running with the user's Keychain permissions.
+Someone with one bearer could exercise its role outside the broker. Each
+bearer covers exactly one engine and project, with a server-side write
+ceiling. Antigravity can only read. There is no personal, legacy, bank
+creation, bank administration or raw upstream grant.
+
+Only the precise `POST /memory/native/v1` path handles this credential.
+No hook payload, path, turn ID, native thread ID or complete transcript
+crosses the link. A lookup or note can still contain sensitive content.
+Use ordinary TLS certificate and hostname verification. The client accepts
+only the reviewed Athena Serve name on port 8890. It follows no redirects.
+The account for each Keychain item binds the hostname and full grant.
+
+Stop or a private turn blocks local delivery. The broker also sends a
+revocation for an in-flight request. Network loss can delay revocation.
+Athena enforces the original ticket deadline and caps operation duration.
+A write already submitted may complete. Never assume a cancelled or
+timed-out write failed. Check the original request ID and exact contents.
+A lost open expires if never activated. Normal closure is asynchronous.
+A disconnected client can leave a Session until expiry and the next
+successful cleanup. The single Athena ledger coordinates deletion and
+corrections for both hosts. Yuu's separate local ledger keeps thread
+bindings. A foreground lookup never waits for a readiness probe.
+
+### Deployment and rollback
+
+1. Verify signed source and reviewed client and broker digests on each
+   host. The original hook release can coexist with a later broker that
+   preserves the wire protocol. Keep both snapshots. Generate hook and MCP
+   commands from the **client** entry. Check the exact files, permissions,
+   trust hashes and the existing guard on each Mac. A changed client
+   digest requires renewed command review. A broker change still needs
+   a signed review and an end-to-end compatibility check.
+2. Use each Mac's own `Workspace.identify(...).record()` values. Never
+   copy device or inode fields between Macs. Confirm registered roots,
+   common Git directories, expected origins and matching
+   [project identities](clients/native/remote.py) before issuing roles.
+   Use `host = yuu` on the laptop with a fresh private receipts database.
+   Never transfer an existing ledger, full profile or Keychain.
+3. On Yuu only, use the system Python in an interactive login session
+   with a verified copy of [pairing.py](clients/native/pairing.py) and its
+   reviewed imports. Pass `enroll_yuu` the private directory, verified
+   Serve hostname and exact approved list of `engine`, `bank`, `write` and
+   `project` values. Each new random credential is read back from Keychain.
+   Only hashes and roles appear in `pairing.attempt` and `athena.json`.
+   A partial attempt requires inspection. Never retry blindly or replace
+   an existing credential. Do not commit host manifests.
+4. Verify the grant list against the approved projects on Athena.
+   Install only that list as owner-only `yuu-grants.json` on Athena.
+   Verify each client identity and its write ceiling. With the proxy
+   idle, use the same service arguments as above, replacing only the
+   reviewed broker entry and `proxy` with `proxy-with-yuu`. Keep the stock
+   handler, policy, credentials, bind address and port. Deny anonymous,
+   incorrect and legacy credentials at the paired route. Recheck legacy
+   protections, health and a real Athena source before proceeding.
+5. Start Yuu's local user service as
+   `/usr/bin/python3 -I -B <broker-entry> yuu`. Check its private socket,
+   the precise MCP entries and reviewed hooks. Test each enrolled client
+   on the actual host. Verify a cross-host original, a private denial,
+   project separation and cleanup. Use fixtures for test writes. Do not
+   use a real bank as a scratchpad.
+6. To revoke, first stop new paired requests on Athena by reverting to
+   plain `proxy` under the reviewed idle-restart procedure. Keep the
+   receipt ledger and pins. Stop Yuu's local broker, remove only the
+   verified registrations if needed, and recheck unaffected clients and
+   deletion receipts. Inspect interrupted writes. Retire credentials only
+   with explicit approval after reference checks. Do not delete the
+   projects or the retained decisions.
 
 See [protocol](clients/native/protocol.py), [broker](clients/native/broker.py),
 [identity](clients/native/peer.py), [backend](clients/native/backend.py),

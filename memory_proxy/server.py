@@ -64,12 +64,16 @@ def unique(pairs):
     return result
 
 
-def handler(base, gateway):
+def handler(base, gateway, *, native_path=None):
     class Handler(base):
         def log_message(self, *args):
             pass
 
         def do_POST(self):
+            if native_path is not None:
+                if self.path != native_path:
+                    return super().do_POST()
+                return self.bound_post()
             if not self.path.startswith("/memory/") and not re.fullmatch(
                 r"/v1/default/banks/[^/]+/sessions/[^/]+",
                 self.path,
@@ -81,6 +85,9 @@ def handler(base, gateway):
                 "Authorization", ""
             ).startswith("Bearer session."):
                 return super().do_POST()
+            return self.bound_post()
+
+        def bound_post(self):
             self.close_connection = True
             try:
                 require(
@@ -93,10 +100,15 @@ def handler(base, gateway):
                 auth = self.headers.get_all("Authorization", [])
                 require(len(auth) == 1 and auth[0].startswith("Bearer "), 401)
                 token = auth[0][7:]
-                is_session = (
-                    self.path == "/memory/close" or self.path.startswith("/v1/")
-                )
-                require(is_session == token.startswith("session."), 401)
+                if native_path is not None:
+                    require(re.fullmatch(r"native\.[a-f0-9]{64}", token), 401)
+                    token = token.removeprefix("native.")
+                else:
+                    is_session = (
+                        self.path == "/memory/close"
+                        or self.path.startswith("/v1/")
+                    )
+                    require(is_session == token.startswith("session."), 401)
                 sizes = self.headers.get_all("Content-Length", [])
                 require(
                     len(sizes) == 1

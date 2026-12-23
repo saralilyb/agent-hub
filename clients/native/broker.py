@@ -35,6 +35,17 @@ class Ticket:
         )
 
 
+@dataclass(frozen=True)
+class Authorization:
+    """A local recheck and the original upper bound on a forwarded call."""
+
+    check: object
+    expires: float
+
+    def __call__(self):
+        return self.check()
+
+
 @dataclass
 class Context:
     peer: tuple
@@ -86,7 +97,7 @@ class Broker:
                 self.draining[ctx.session.sid] = (ctx.io, ctx.probing)
             ctx.session = None
 
-    def maintain(self):
+    def maintain(self, *, filter_pending=None):
         with self.lock:
             now = self.clock()
             for key, ctx in list(self.active.items()):
@@ -106,6 +117,8 @@ class Broker:
             }
             pending = self.backend.ledger.pending(int(now))
             ready = [p for p in pending if p[0] not in self.draining]
+        if filter_pending:
+            ready = filter_pending(ready)
         return self.backend.sweep(ready)
 
     def _start(self, key, peer, space, source, now):
@@ -336,7 +349,15 @@ class Broker:
                     session = ctx.session = self.backend.open(
                         engine, key, space.bank, engine in self.writes
                     )
-            output = self.backend.execute(session, action, args, current)
+                until = min(
+                    expires,
+                    session.expires,
+                    ctx.idle,
+                    self.clock() + deadline - time.monotonic(),
+                )
+            output = self.backend.execute(
+                session, action, args, Authorization(current, until)
+            )
             space.verify()
             with self.lock:
                 require(current() and session is ctx.session)

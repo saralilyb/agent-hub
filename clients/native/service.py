@@ -1,7 +1,7 @@
 """Private native endpoint attached to Athena's existing authorization proxy.
 
-The HTTP handler, HTTP client policy and tenant key loader stay with the
-installed service. The new tools are unreachable on its TCP listener.
+The normal mode keeps the installed HTTP handler. A distinct opt-in mode
+exposes a single authenticated operation endpoint for the paired Mac.
 """
 
 import contextlib
@@ -138,9 +138,7 @@ def endpoint(home, broker, identify, observer=None):
                 path.unlink()
 
 
-def attach(home, upstream, quick):
-    from .peer import alive, identify
-
+def registry_for(home, host):
     require(
         home.resolve() == home
         and home.is_dir()
@@ -150,11 +148,63 @@ def attach(home, upstream, quick):
     config = read(home / "policy.json")
     fields(config, "roots", "banks", "writes", "host")
     require(
-        config["host"] == "athena"
+        config["host"] == host
         and os.uname().nodename.split(".")[0].lower() == config["host"]
     )
     registry = Registry(config["roots"], config["banks"])
     require(set(read(home / "roots.json")) == set(map(str, registry.entries)))
+    return config, registry
+
+
+def yuu(home):
+    from .keychain import Keychain
+    from .peer import alive, identify
+    from .remote import projects
+    from .remote_client import connect
+
+    config, registry = registry_for(home, "yuu")
+    with contextlib.closing(Ledger(home / "receipts.sqlite")) as ledger:
+        pairing = read(home / "athena.json")
+        link = connect(
+            ledger,
+            pairing,
+            projects(registry, pairing["grants"]),
+            config["writes"],
+            Keychain(),
+        )
+        broker = Broker(
+            registry, link, config["writes"], alive=alive, probe=link
+        )
+        serve_local(home, broker, identify)
+
+
+def serve_local(home, broker, identify, route=None):
+    with endpoint(home, broker, identify):
+        print("Local project memory ready", file=sys.stderr, flush=True)
+        while True:
+            try:
+                unresolved = broker.maintain(
+                    filter_pending=route.cleanup if route else None
+                )
+                if unresolved:
+                    print(
+                        "Local project cleanup pending",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            except Exception:
+                print(
+                    "Local project cleanup failed",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            time.sleep(30)
+
+
+def attach(home, upstream, quick, route=None):
+    from .peer import alive, identify
+
+    config, registry = registry_for(home, "athena")
     with contextlib.closing(Ledger(home / "receipts.sqlite")) as ledger:
         pins = enroll(home, registry, upstream)
         require(ledger.sent_banks() <= pins.keys())
@@ -163,27 +213,33 @@ def attach(home, upstream, quick):
         broker = Broker(
             registry, backend, config["writes"], alive=alive, probe=probe
         )
-        with endpoint(home, broker, identify):
-            print("Local project memory ready", file=sys.stderr, flush=True)
-            while True:
-                try:
-                    unresolved = broker.maintain()
-                    if unresolved:
-                        print(
-                            "Local project cleanup pending",
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                except Exception:
-                    print(
-                        "Local project cleanup failed",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                time.sleep(30)
+        if route is not None:
+            try:
+                from .remote import projects
+
+                grants = read(home / "yuu-grants.json")
+                route.attach(
+                    Backend(ledger, upstream, "yuu", pins=pins),
+                    Backend(ledger, quick, "yuu", pins=pins),
+                    grants,
+                    projects(registry, grants),
+                    config["writes"],
+                )
+            except Exception:
+                # The existing Athena path must survive a bad remote file.
+                print(
+                    "Remote project memory inactive",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        try:
+            serve_local(home, broker, identify, route)
+        finally:
+            if route is not None:
+                route.detach()
 
 
-def guarded_attach(home, url, key):
+def guarded_attach(home, url, key, route=None):
     # Native misconfiguration must not interrupt any existing HTTP clients.
     delay = 2
     while True:
@@ -192,6 +248,7 @@ def guarded_attach(home, url, key):
                 home,
                 upstream_api(url, key),
                 upstream_api(url, key, timeout=0.2),
+                route,
             )
             return
         except Exception:
@@ -202,18 +259,38 @@ def guarded_attach(home, url, key):
             delay = min(delay * 2, 300)
 
 
-def run(home, path, policy, bind, port):
+def run(home, path, policy, bind, port, *, linked=False):
     require(bind == "127.0.0.1" and port == "18891")
     path = Path(path)
     require(path.is_absolute() and path.resolve() == path)
     spec = importlib.util.spec_from_file_location("stock", path)
     stock = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(stock)
-    with stock.ThreadingHTTPServer((bind, int(port)), stock.Handler) as server:
+    route, request = None, stock.Handler
+    if linked:
+        from memory_proxy.guards import sha
+        from memory_proxy.server import handler
+
+        from .remote import PATH, Route
+
+        route = Route()
+        request = handler(stock.Handler, route, native_path=PATH)
+    with stock.ThreadingHTTPServer((bind, int(port)), request) as server:
         server.policy, server.upstream_key = stock.load_policy(policy)
+        if linked:
+            try:
+                route.excluded = {sha(server.upstream_key)}
+                route.excluded.update(
+                    row["key_sha256"]
+                    for row in server.policy["clients"].values()
+                )
+            except (KeyError, TypeError, AttributeError):
+                # If credential separation cannot be verified, keep the
+                # bound handler denying requests and the stock proxy alive.
+                route = None
         thread = threading.Thread(
             target=guarded_attach,
-            args=(home, server.policy["upstream"], server.upstream_key),
+            args=(home, server.policy["upstream"], server.upstream_key, route),
             daemon=True,
         )
         thread.start()
