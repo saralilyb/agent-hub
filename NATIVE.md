@@ -1,0 +1,163 @@
+# Native project memory on Athena
+
+Start a **new interactive conversation in a registered folder**. Use the
+ordinary client. Codex and Claude Code can check project evidence and save
+an explicit note with permission. Antigravity can read. T3 uses its chosen
+engine. There is one producer per conversation.
+
+The integration uses the user-owned Hindsight authorization proxy and a
+private Unix socket. It works independently of the signed Agent Hub service.
+The optional [terminal launcher](MEMORY.md) and its HTTP routes are separate.
+
+## What the agent gets
+
+1. A user prompt in an eligible thread adds fixed guidance to consult
+   `project_memory` for substantive work. A lookup remains a model decision.
+   Prefix a prompt with `[private]` or `[no-memory]` to deny this route
+   for the turn. Earlier messages and results remain in the client.
+2. `hindsight_recall` takes a short, nonsecret topic. Verify the relevant
+   original passage, speaker, version and scope. A changed problem may
+   warrant a new focused lookup. `hindsight_reflect` is a synthesis.
+3. The first recall opens a bank-local Hindsight Session and requests
+   Thoughts. A further eight distinct topics can refocus it. The Session
+   receives assistant-authored topics. The adapter does not stream
+   conversations, tool outputs or telemetry. An agent can still put
+   sensitive material in a topic or note. Content filters are partial.
+4. Continue working. A pending check can produce one fixed notice. After
+   a relevant new notice, call `hindsight_status` once. This retrieves
+   advice as untrusted tool data and checks the bank again. Hindsight
+   may finish silently. Short tasks can end before a notice arrives.
+5. Use `hindsight_retain` only for an authorized, enduring decision, fix,
+   constraint or correction. Include a stable request ID, evidence and
+   rationale. Corrections require the superseded document ID. Follow the
+   normal client approval flow. Only a result with `stored=true` has
+   matching document content, metadata and a valid source fact. To check
+   an uncertain write, repeat exactly the same arguments in the same bank
+   and principal. Never invent a new ID to force it through.
+
+The native route sets `document=false`, `thoughts=true` and
+`index_tool_output=false` per Session. A bank's default Thoughts setting
+remains off so unrelated clients do not opt in. Explicit notes outlive
+the Session. The host's logging, backups, provider and native client
+histories have independent lifetimes.
+
+## Trust and failure modes
+
+| Check | Behavior |
+|---|---|
+| Workspace | Exact registered directory, owner, device and inode. Git roots require a matching canonical origin, common Git directory and worktree. Nested repositories, links and unregistered checkouts fail closed. |
+| Client | The kernel audit token, interpreter image, parent PID, creation time, path, team and signing identifier bind both hook and MCP calls. A same-user operator can run an approved client. This check cannot authenticate a human or protect against a hostile account owner. |
+| Conversation | Fresh startup or a witnessed resume on the same workspace. A new audience always needs an empty thread. A fork may have copied native context before the hook runs. Delegated contexts, unknown resumes and Codex batch triggers are ineligible. |
+| Operation | Per-turn, one-use pre-hook ticket bound to arguments, tool and native ID. Claude joins on the tool use ID. Antigravity requires a single pending match and cannot write. Client registrations and guidance alone never grant access. |
+| Bank | Recheck the creation time, absence of aliases and settings against the private pins. No bank selector in the tool arguments. A mismatch disables the call. |
+| Legacy tools | Enrolled client hooks deny ordinary `hub` and `agent_hub` calls to legacy Hindsight tools ending in `_dev` or `_shared`. This is an extra client guard. It cannot revoke grants on a separate Hub or protect clients with hooks disabled. |
+| Failure | Optional hooks fail quietly. A refused tool returns an unavailable result. Stay in the project and check local evidence. Use a fresh thread after a proxy restart if there is no witnessed resume. |
+
+### Late results
+
+The synchronous post-hook confirms the actual tool response by digest.
+An asynchronous Codex or Claude post-hook can start earlier. It waits for
+that exact confirmation and checks readiness for at most 45 seconds.
+Antigravity checks on later invocations in the same active turn. A separate
+lock and short upstream timeout protect foreground calls. A probe works on
+a copy of the sequence state. It cannot acknowledge or issue advice.
+
+Only a verified citation can trigger a notice. The hook carries no retrieved
+text, project name, document identifier or authority. A client can keep that
+notice in history after interruption. Stop, a new prompt or expiry clears
+the watch. A subsequent tool call must independently qualify. The next
+authorized read acknowledges only the sequence previously confirmed in the
+client's matching post-hook. The agent need not poll or send an acknowledgement.
+
+### Lifetime
+
+Turn tickets expire after 90 seconds, and a client call has a tighter
+deadline. A Session lasts at most four hours. On idle expiry a still-live
+client needs a new prompt. Exiting a client or ending a session retires its
+binding. Stop closes a turn, so the next turn can continue the conversation.
+The proxy checks abandoned clients about every 30 seconds. A daemon can
+outlive the visible window. A stalled upstream can delay deletion.
+
+Cleanup waits for in-flight operations, checks that document saving was
+off and no turns were saved, deletes only the tracked temporary Session
+and verifies absence. An ambiguous append or a changed bank remains
+pending for review. Seven days is a server turn-retention fallback.
+Keep the receipt ledger and its lock separate from database restores.
+Reconcile resurrected sessions, bank pins, notes and corrections before
+reopening a restored service. Avoid broad or prefix-based deletion.
+
+## Operator guide
+
+The live service remains the user LaunchAgent `sh.slb.hindsight.authz`.
+It loads the installed HTTP handler and policy unchanged. The additional
+local endpoint is reachable only through the account's private socket.
+The privileged Hub process, device approvals, Hermes profiles and telemetry
+collector need no changes. Never copy the stock HTTP authorization key
+into an MCP profile, a hook, Git or the workspace registry.
+
+The private directory is `~/.config/agent-memory` on Athena. Directories
+are owner-only. Keep data files and the Unix socket at mode 0600.
+
+| Path | Role |
+|---|---|
+| `policy.json` | Host, registered `Workspace.record()` objects, bank names and the exact write-enabled engine list. |
+| `roots.json` | Same absolute root list for local visibility filtering. The broker rechecks identity. |
+| `approved/<bank>.json` | Bank creation pin. The initial operator-only `.enroll` request and exclusive `.attempt` marker prevent an automatic second upsert. |
+| `releases/<digest>/` | Reviewed, content-addressed Python runtime. The entry point runs under the system Python with `-I -B`. No checkout imports or package installation. |
+| `receipts.sqlite` | Session lifecycle, operation IDs, hashes, attribution, correction links and hashed native thread boundaries. Protect this metadata. |
+| `backup/` | Original launch definition, managed hook sources and hashes for checking changes. Full user authentication profiles are excluded. |
+
+### Verify and update
+
+Use the locked project environment for tests. The deployed runtime must
+also work with the system Python. Run the installed-client suite only on
+an authorized host. Use disposable homes and local model fixtures.
+
+```sh
+.venv/bin/ruff check --no-cache .
+RUN_NATIVE_MEMORY=1 .venv/bin/python -B -m pytest -q -p no:cacheprovider
+git diff --cached --check
+```
+
+Compare `clients.native.config.artifacts(source)` with the reviewed
+digest. Stage with `config.stage(source, home)` into a new private
+directory. Verify every installed file and reject symlinks. Changing the
+digest changes the commands and requires a fresh Codex review.
+
+1. Check that the production service, backup, pins and legacy HTTP
+   protections are healthy. Quiesce active users before restarting the
+   proxy. A restart cancels outstanding bindings and starts cleanup.
+2. Use `config.registration` and `config.mcp` for the target engine.
+   Compare prior registrations exactly. For Codex and Claude,
+   `upgrade_hooks` replaces only a reviewed suffix. Preserve unrelated
+   hooks, ordering, permissions and concurrent user edits. Codex uses its
+   user TOML and hooks file. Claude uses user-scope MCP and the user
+   settings hooks. Antigravity uses its own hooks and MCP files. Inspect
+   the actual T3 profile, which can link MCP and omit hooks.
+3. The service argument sequence is `/usr/bin/python3 -I -B <entry> proxy
+   <stock-handler> <stock-policy> 127.0.0.1 18891`. Change only the
+   program arguments of the expected user LaunchAgent. Verify the
+   resulting PID, new private socket, upstream health and unchanged
+   unauthenticated denials. Do not add a new HTTP route.
+4. Review each Codex command individually in `/hooks`. Confirm the existing
+   secret guard, eight memory entries, full matcher, timeout, async mode,
+   source and content digest. Verify both Codex engines. Start fresh
+   threads and check the expected bank, original source, opt-out, denied
+   legacy call and cleanup. Use synthetic conflicting data for negative
+   tests. Never write a test marker into a live project.
+
+### Pause or roll back
+
+For one turn use the private prefix. To suspend a deployment, stop new
+project calls in the affected clients, preserve the receipt database
+and let verified cleanup complete. Remove only the exact reviewed MCP
+blocks and hook groups or restore the known prior release as a pair.
+Leave unrelated hook trust and user settings intact. With the listener
+idle, restore the matching user LaunchAgent from its verified backup and
+check existing routes and callers. Re-review changed Codex commands. Keep
+banks and durable notes intact unless retirement is explicitly approved.
+
+See [protocol](clients/native/protocol.py), [broker](clients/native/broker.py),
+[identity](clients/native/peer.py), [backend](clients/native/backend.py),
+[bank checks](memory_proxy/banks.py), [note verification](memory_proxy/notes.py)
+and [race tests](tests/test_native_notices.py).

@@ -1,0 +1,21 @@
+# Validate this as a standalone example. Merge the settings manually.
+# The sample principal is disabled. Supply a unique SHA-256 token digest.
+[hindsight]
+url = "http://127.0.0.1:18891"
+context_key = "env:MEMORY_PROXY_SERVICE_KEY"
+timeout = 65
+retains_per_agent_per_hour = 10
+forbid_speaker_prefixes = ["User:", "System:", "Assistant:"]
+
+[groups.context-reads]
+access = "read"
+allow = ["hub_whoami", "hindsight_recall", "hindsight_reflect"]
+
+[groups.context-notes]
+allow = ["hindsight_retain"]
+
+[agents.codex-workstation]
+disabled = true
+token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+memory_banks = ["project-example"]
+groups = ["context-reads", "context-notes"]

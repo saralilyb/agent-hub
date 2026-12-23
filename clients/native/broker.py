@@ -1,0 +1,352 @@
+"""Join native events and MCP calls without trusting a model-supplied ID."""
+
+import threading
+import time
+from dataclasses import dataclass, field
+
+from memory_proxy.guards import TOKEN, checked, digest, require
+
+from .protocol import TOOLS, call_id, encode, normalize, uid
+
+ENGINES = ("codex", "claude", "antigravity")
+
+
+@dataclass
+class Ticket:
+    method: str
+    fingerprint: str
+    expires: float
+    spent: bool = False
+    result: str = ""
+    seq: int = 0
+    session: str = ""
+    posted: bool = False
+    poll_after: float = 0
+    poll_until: float = 0
+    step: int = -1
+
+    def matches(self, req):
+        return (
+            self.spent
+            and self.result
+            and self.method == req["tool"]
+            and self.fingerprint == req["fingerprint"]
+            and self.result == req["receipt"]
+        )
+
+
+@dataclass
+class Context:
+    peer: tuple
+    workspace: object
+    idle: float
+    session: object = None
+    watch: object = None
+    turn: str = ""
+    tickets: dict = field(default_factory=dict)
+    seen: set = field(default_factory=set)
+    io: object = field(default_factory=threading.Lock)
+    probing: object = field(default_factory=threading.Lock)
+
+    def stop(self):
+        self.turn = ""
+        self.watch = None
+        self.tickets.clear()
+
+
+class Broker:
+    def __init__(self, registry, backend, writes, alive=None, probe=None):
+        self.registry = registry
+        self.backend = backend
+        self.probe = probe or backend
+        self.clock = backend.clock
+        self.writes = frozenset(writes)
+        self.alive = alive
+        require(self.writes <= {"codex", "claude"})
+        self.lock = threading.Lock()
+        self.active = {}
+        self.draining = {}
+        with self.backend.ledger.transaction() as db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS native_thread("
+                "identity TEXT PRIMARY KEY, workspace TEXT NOT NULL)"
+            )
+
+    def _remove(self, key):
+        ctx = self.active.pop(key, None)
+        if ctx:
+            ctx.stop()
+            self._retire(ctx)
+
+    def _retire(self, ctx):
+        ctx.watch = None
+        if ctx.session:
+            self.backend.close(ctx.session)
+            if ctx.io.locked() or ctx.probing.locked():
+                self.draining[ctx.session.sid] = (ctx.io, ctx.probing)
+            ctx.session = None
+
+    def maintain(self):
+        with self.lock:
+            now = self.clock()
+            for key, ctx in list(self.active.items()):
+                if self.alive and not self.alive(ctx.peer):
+                    self._remove(key)
+                elif ctx.idle <= now:
+                    # Preserve an observed, still-live client identity for
+                    # its next prompt. Drop all current-turn authorizations.
+                    ctx.stop()
+                    self._retire(ctx)
+                elif ctx.session and ctx.session.expires <= now:
+                    self._retire(ctx)
+            self.draining = {
+                k: locks
+                for k, locks in self.draining.items()
+                if any(lock.locked() for lock in locks)
+            }
+            pending = self.backend.ledger.pending(int(now))
+            ready = [p for p in pending if p[0] not in self.draining]
+        return self.backend.sweep(ready)
+
+    def _start(self, key, peer, space, source, now):
+        # Unknown resumes and every explicit fork stay off. Persist hashes
+        # only, so a restart cannot silently change a thread's audience.
+        fingerprint = digest(space.record())
+        require(source in ("startup", "resume"))
+        with self.backend.ledger.transaction() as db:
+            if source == "startup":
+                added = db.execute(
+                    "INSERT OR IGNORE INTO native_thread VALUES (?,?)",
+                    (key, fingerprint),
+                )
+                require(added.rowcount == 1)
+            else:
+                existing = db.execute(
+                    "SELECT workspace FROM native_thread WHERE identity=?",
+                    (key,),
+                ).fetchone()
+                require(existing == (fingerprint,))
+        self._remove(key)
+        if len(self.active) >= 512:
+            for old, ctx in list(self.active.items()):
+                if ctx.idle <= now:
+                    self._remove(old)
+        require(len(self.active) < 512)
+        self.active[key] = Context(peer, space, now + 4 * 3600)
+        return {"registered": True}
+
+    def _ticket(self, ctx, engine, req, now):
+        method = req["tool"]
+        require(method in TOOLS)
+        token = req["call"]
+        if engine == "antigravity":
+            require(token is None)
+            # Antigravity's MCP metadata omits the call ID. Never guess
+            # which of two simultaneous requests to attribute to it.
+            pending = [
+                k
+                for k, t in ctx.tickets.items()
+                if not t.spent and t.expires > now
+            ]
+            require(len(pending) == 1)
+            token = pending[0]
+        ticket = ctx.tickets[call_id(token)]
+        require(not ticket.spent and ticket.expires > now)
+        ticket.spent = True
+        require(
+            ticket.method == method
+            and ticket.fingerprint == digest(req["args"])
+        )
+        return ticket
+
+    def _observe(self, ctx, req, now):
+        name = req["event"]
+        if name == "UserPromptSubmit":
+            turn = uid(req["turn"])
+            ctx.stop()
+            if ctx.peer[0] == "antigravity" and not ctx.seen:
+                require(req.get("initial") is True)
+            # A queued Claude prompt can share an ID with a private one.
+            require(len(ctx.seen) < 10000)
+            duplicate = turn in ctx.seen
+            ctx.seen.add(turn)
+            if req["blocked"] is not False or duplicate:
+                return {"active": False}
+            ctx.turn = turn
+            return {"active": True}
+        if name == "Stop":
+            ctx.stop()
+            return {"active": False}
+        token = call_id(req["call"])
+        method = req["tool"]
+        fingerprint = checked(req["fingerprint"], TOKEN)
+        require(method in TOOLS)
+        if name == "PreToolUse":
+            require(len(ctx.tickets) < 256)
+            if token in ctx.tickets:
+                ctx.stop()
+                require(False)
+            ctx.tickets[token] = Ticket(method, fingerprint, now + 90)
+        else:
+            require(name == "PostToolUse")
+            ticket = ctx.tickets[token]
+            require(not ticket.posted and ticket.matches(req))
+            if ctx.peer[0] == "antigravity" and ctx.watch is ticket:
+                step = req["step"]
+                require(type(step) is int and step >= 0)
+                ticket.step = step
+            if ticket.seq:
+                require(
+                    ctx.session
+                    and ticket.session == ctx.session.sid
+                    and ticket.seq == ctx.session.issued
+                    and ticket.expires > now
+                )
+                ctx.session.delivered = ticket.seq
+            ticket.posted = True
+        return {"ok": True}
+
+    def _notice(self, key, ctx, req, space):
+        """Return only readiness. Never deliver or acknowledge via a hook."""
+        with self.lock:
+            require(self.active.get(key) is ctx and ctx.turn)
+            ticket = ctx.watch
+            if req["event"] == "Notice":
+                require(ctx.peer[0] in ("codex", "claude"))
+                require(ctx.turn == uid(req["turn"]))
+                exact = ctx.tickets[call_id(req["call"])]
+                require(
+                    exact.matches(req) and exact.method == "hindsight_recall"
+                )
+                if exact is not ticket:
+                    return {}
+            else:
+                require(ctx.peer[0] == "antigravity" and req["turn"] is None)
+                if ticket and ticket.posted:
+                    require(type(req["steps"]) is int)
+                    require(0 <= ticket.step < req["steps"])
+            if not ticket:
+                return {}
+            session = ctx.session
+            turn = ctx.turn
+            budget = 0.28 if ctx.peer[0] == "antigravity" else 3.5
+            limit = time.monotonic() + budget
+
+            def current():
+                return (
+                    self.active.get(key) is ctx
+                    and ctx.watch is ticket
+                    and ctx.session is session
+                    and ctx.turn == turn
+                    and time.monotonic() < limit
+                    and self.clock()
+                    < min(ticket.poll_until, ctx.idle, session.expires)
+                )
+
+            require(current() and session.sid == ticket.session)
+            # Async and synchronous post-hooks race. Only the latter may
+            # confirm receipt. Never delay a foreground call waiting for IO.
+            if not ticket.posted or self.clock() < ticket.poll_after:
+                return {"waiting": True}
+            if ctx.io.locked() or not ctx.probing.acquire(blocking=False):
+                return {"waiting": True}
+            ticket.poll_after = self.clock() + 2.5
+        try:
+            space.verify()
+            available, checking = self.probe.readiness(session, current)
+            space.verify()
+            with self.lock:
+                require(current())
+                if ctx.io.locked():
+                    return {"waiting": True}
+                if available or not checking:
+                    ctx.watch = None
+                return {
+                    "available": available,
+                    "waiting": checking and not available,
+                }
+        finally:
+            ctx.probing.release()
+
+    def handle(self, peer, req):
+        deadline = time.monotonic() + 70
+        engine, pid, birth = peer
+        require(engine in ENGINES and pid > 1 and birth > 0)
+        name = req["event"]
+        key = digest([engine, uid(req["session"])])
+        try:
+            space = self.registry.lookup(req["cwd"])
+            if name in ("SessionStart", "UserPromptSubmit", "call"):
+                space.verify()
+        except Exception:
+            with self.lock:
+                if key in self.active and self.active[key].peer == peer:
+                    self._remove(key)
+            raise
+        with self.lock:
+            now = self.clock()
+            if name == "SessionStart":
+                return self._start(key, peer, space, req["source"], now)
+            ctx = self.active[key]
+            require(ctx.peer == peer)
+            if name == "SessionEnd" or space != ctx.workspace:
+                self._remove(key)
+                require(name == "SessionEnd")
+                return {"closed": True}
+            if ctx.idle <= now:
+                ctx.stop()
+                self._retire(ctx)
+                require(name == "UserPromptSubmit")
+            if name not in ("Notice", "Pulse"):
+                ctx.idle = now + 4 * 3600
+            if name != "UserPromptSubmit":
+                require(ctx.turn)
+                if engine != "antigravity" and not (
+                    engine == "claude" and name == "call"
+                ):
+                    require(ctx.turn == uid(req["turn"]))
+            if name not in ("call", "Notice", "Pulse"):
+                return self._observe(ctx, req, now)
+            turn = ctx.turn
+            if name == "call":
+                ticket = self._ticket(ctx, engine, req, now)
+                expires = min(ticket.expires, now + 70)
+                action = TOOLS[req["tool"]]
+                args = normalize(action, req["args"])
+                if action == "retain":
+                    require(engine in self.writes)
+
+        if name != "call":
+            return self._notice(key, ctx, req, space)
+
+        def current():
+            return (
+                self.active.get(key) is ctx
+                and ctx.turn == turn
+                and self.clock() < min(ctx.idle, expires)
+                and time.monotonic() < deadline
+            )
+
+        with ctx.io:
+            with self.lock:
+                require(current())
+                session = ctx.session
+                if not session or session.expires <= self.clock():
+                    self._retire(ctx)
+                    session = ctx.session = self.backend.open(
+                        engine, key, space.bank, engine in self.writes
+                    )
+            output = self.backend.execute(session, action, args, current)
+            space.verify()
+            with self.lock:
+                require(current() and session is ctx.session)
+                ticket.result = digest(encode(output))
+                ticket.session = session.sid
+                ticket.seq = output.get("untrusted_advice", {}).get("seq", 0)
+                if ticket.seq or output.get("checking") is False:
+                    ctx.watch = None
+                elif action == "recall" and output.get("checking") is True:
+                    ticket.poll_after = self.clock() + 2
+                    ticket.poll_until = min(ticket.expires, self.clock() + 45)
+                    ctx.watch = ticket
+                return output

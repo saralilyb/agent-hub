@@ -12,13 +12,19 @@ from pathlib import Path
 
 import httpx2 as httpx
 from fastmcp.exceptions import ToolError
+from fastmcp.server.dependencies import get_http_headers
 from pydantic import StrictInt
 
 RETAIN = "hindsight_retain_dev"
-TOOL_NAMES = frozenset({
+LEGACY = frozenset({
     "hindsight_recall_dev", "hindsight_reflect_dev", RETAIN,
     "hindsight_recall_shared",
 })
+BOUND = frozenset({
+    "hub_whoami", "hindsight_recall", "hindsight_reflect", "hindsight_retain",
+})
+WRITES = frozenset({RETAIN, "hindsight_retain"})
+TOOL_NAMES = LEGACY | BOUND
 DEFAULTS = {
     "dev_bank": "dev",
     "shared_bank": "shared",
@@ -36,10 +42,29 @@ UPSTREAM_ERROR = "Hindsight request failed"
 MAX_SHARED_RESULTS = 20
 
 
+def validate_binding(owner, spec, standing, requestable):
+    banks = spec.get("memory_banks")
+    if requestable & BOUND:
+        raise ValueError(f"{owner} cannot request bound memory tools")
+    if "memory_banks" not in spec and not standing & BOUND:
+        return
+    if (not isinstance(banks, list) or not banks
+            or not all(isinstance(bank, str) and re.fullmatch(
+                r"shared|workbench|project-[a-z0-9][a-z0-9-]{0,55}", bank
+            ) for bank in banks)
+            or len(set(banks)) != len(banks)):
+        raise ValueError(f"{owner} needs distinct approved memory_banks")
+    if (standing | requestable) & LEGACY:
+        raise ValueError(f"{owner} mixes bound and legacy memory tools")
+    if "hub_whoami" not in standing:
+        raise ValueError(f"{owner} needs hub_whoami for bound memory")
+
+
 def validate_config(spec):
     if not isinstance(spec, dict):
         raise ValueError("[hindsight] must be a table")
-    if unknown := sorted(spec.keys() - DEFAULTS.keys() - {"url", "api_key"}):
+    options = {"url", "api_key", "context_key"}
+    if unknown := sorted(spec.keys() - DEFAULTS.keys() - options):
         raise ValueError(f"[hindsight] has unknown keys: {', '.join(unknown)}")
 
     url = spec.get("url")
@@ -58,13 +83,19 @@ def validate_config(spec):
             ))):
         raise ValueError(url_error)
 
-    ref = spec.get("api_key")
-    if not isinstance(ref, str) or not (
-        re.fullmatch(r"env:[A-Za-z_][A-Za-z0-9_]*", ref)
-        or (ref.startswith("file:") and Path(ref[5:]).is_absolute()
-            and not re.search(r"[\x00-\x1f\x7f]", ref))
-    ):
-        raise ValueError("[hindsight] api_key must be env:NAME or file:/path")
+    if not {"api_key", "context_key"} & spec.keys():
+        raise ValueError("[hindsight] needs api_key or context_key")
+    for name in ("api_key", "context_key"):
+        if name not in spec:
+            continue
+        ref = spec[name]
+        if not isinstance(ref, str) or not (
+            re.fullmatch(r"env:[A-Za-z_][A-Za-z0-9_]*", ref)
+            or (ref.startswith("file:") and Path(ref[5:]).is_absolute()
+                and not re.search(r"[\x00-\x1f\x7f]", ref))
+        ):
+            raise ValueError(f"[hindsight] {name} must be env:NAME or "
+                             "file:/path")
 
     settings = DEFAULTS | spec
     for key in ("dev_bank", "shared_bank"):
@@ -333,3 +364,109 @@ def register(hub, policy, spec, api_key, *, denied):
             raise ToolError(UPSTREAM_ERROR)
         return {"bank": shared_bank, "provenance_note": SHARED_NOTE,
                 "results": _without_diagnostics(results[:MAX_SHARED_RESULTS])}
+
+
+def register_bound(hub, policy, spec, key, *, denied):
+    """Require both the Hub principal and an independent launch grant."""
+    settings = DEFAULTS | spec
+    url = settings["url"].rstrip("/") + "/memory/"
+    prefixes = tuple(_normalize_speaker_prefix(p)
+                     for p in settings["forbid_speaker_prefixes"])
+
+    async def call(tool, args):
+        agent = policy.agent()
+        banks = policy.memory_banks
+        grant = get_http_headers().get("x-memory-grant", "")
+        if (not policy.allowed(agent, tool) or not banks.get(agent)
+                or not re.fullmatch("[0-9a-f]{64}", grant)
+                or (tool in WRITES and agent in policy.read_only_agents)):
+            raise ToolError(denied)
+        request = {"principal": agent, "banks": list(banks[agent]),
+                   "grant": grant, "args": args}
+        if tool == "hindsight_retain":
+            request["limit"] = settings["retains_per_agent_per_hour"]
+        try:
+            async with httpx.AsyncClient(
+                timeout=settings["timeout"], follow_redirects=False,
+                trust_env=False, headers={"Authorization": f"Bearer {key}"},
+            ) as client:
+                response = await client.post(
+                    url + tool.split("_", 1)[1], json=request,
+                )
+                if response.status_code in (401, 403, 404):
+                    raise ToolError(denied)
+                if response.status_code == 409:
+                    raise ToolError("Memory request ID conflict")
+                if response.status_code == 429:
+                    raise ToolError("Memory write limit reached")
+                if response.status_code == 422:
+                    raise ToolError("Memory request rejected by content policy")
+                response.raise_for_status()
+                data = response.json()
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError, RecursionError):
+            raise ToolError(UPSTREAM_ERROR) from None
+
+        # Discard replies crossing a policy reload, cutoff or expiry.
+        if (banks is not policy.memory_banks or not policy.allowed(agent, tool)
+                or not isinstance(data, dict)
+                or data.get("principal") != agent
+                or data.get("bank") not in banks[agent]):
+            raise ToolError(denied)
+        if tool == "hub_whoami":
+            data["grants"] = [
+                name for name in sorted(BOUND)
+                if policy.allowed(agent, name)
+                and (name not in WRITES or data.get("write") is True)
+            ]
+            data.pop("write", None)
+        if tool in WRITES:
+            policy.audit.write(
+                agent=agent, method="hindsight/retain", bank=data["bank"],
+                decision="allow", document_id=data["document_id"],
+                operation_id=data["operation_id"], status=data["status"],
+            )
+        return data
+
+    @hub.tool
+    async def hub_whoami() -> dict:
+        """Check this launch's memory bank, identity and effective grants."""
+        return await call("hub_whoami", {})
+
+    @hub.tool
+    async def hindsight_recall(
+        query: str, max_tokens: StrictInt = 2048,
+    ) -> dict:
+        """Find memory. Check originals before acting on advice."""
+        return await call("hindsight_recall",
+                          {"query": query, "max_tokens": max_tokens})
+
+    @hub.tool
+    async def hindsight_reflect(
+        query: str, max_tokens: StrictInt = 2048,
+    ) -> dict:
+        """Synthesize memory. Check cited facts against original evidence."""
+        return await call("hindsight_reflect",
+                          {"query": query, "max_tokens": max_tokens})
+
+    @hub.tool
+    async def hindsight_retain(
+        request_id: str, content: str, rationale: str, evidence: str,
+        kind: str = "decision", supersedes: str | None = None,
+    ) -> dict:
+        """Save a scoped memory note with a stable request_id and source.
+
+        Use decision, constraint, fix or correction (supply the superseded
+        document ID). Reuse identical arguments to verify pending work.
+        Only stored=true confirms extraction. Never quote a speaker or tool.
+        """
+        if len(content) > settings["max_content_chars"]:
+            raise ToolError("Memory note exceeds the configured size")
+        if any(_normalize_speaker_prefix(line).startswith(prefixes)
+               for value in (content, rationale, evidence)
+               for line in value.splitlines()):
+            raise ToolError("Memory note contains a forbidden speaker prefix")
+        return await call("hindsight_retain", {
+            "request_id": request_id, "content": content,
+            "rationale": rationale, "evidence": evidence, "kind": kind,
+            "supersedes": supersedes,
+        })
