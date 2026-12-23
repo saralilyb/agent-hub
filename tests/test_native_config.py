@@ -169,6 +169,45 @@ def test_distinct_non_git_roots_cannot_share_an_audience(tmp_path):
         Registry(records, [BANK])
 
 
+def test_gothub_project_pins_the_flat_ssh_origin(tmp_path):
+    folder = tmp_path.resolve()
+
+    def git(*args):
+        subprocess.run(
+            ["/usr/bin/git", "-C", folder, *args],
+            check=True,
+            env={
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "PATH": "/usr/bin:/bin",
+            },
+            capture_output=True,
+        )
+
+    git("init", "-q")
+    remote = "ssh://gothub/dotfiles.git"
+    git("remote", "add", "origin", remote)
+    space = Workspace.identify(folder, BANK)
+    assert space.origin == remote
+    Registry([space.record()], [BANK]).lookup(str(folder)).verify()
+    git("config", "remote.origin.url", "ssh://gothub/another.git")
+    with pytest.raises(Refused):
+        space.verify()
+    for other in (
+        "ssh://gothub/another.git",
+        "ssh://other/dotfiles.git",
+        "ssh://gothub/team/dotfiles.git",
+        "ssh://gothub/../dotfiles.git",
+        "ssh://user@gothub/dotfiles.git",
+        "ssh://gothub:2222/dotfiles.git",
+        "ssh://gothub/dotfiles.git?extra",
+        "ssh://gothub/dotfiles%2fgit.git",
+    ):
+        git("config", "remote.origin.url", other)
+        with pytest.raises(Refused):
+            Workspace.identify(folder, BANK)
+
+
 def test_only_fixed_notice_reaches_next_model_request(monkeypatch, capsys):
     from clients.native.protocol import NOTICE
 

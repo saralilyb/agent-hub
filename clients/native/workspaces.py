@@ -61,7 +61,14 @@ class Workspace:
                 == remote
             )
             require(git(root, "remote", "get-url", "--all", "origin") == remote)
-            origin, directory = canonical(remote), str(common)
+            # Preserve the managed flat alias exactly, without broadening
+            # accepted origins for any other project or the CLI launcher.
+            origin = (
+                remote
+                if remote == "ssh://gothub/dotfiles.git"
+                else canonical(remote)
+            )
+            directory = str(common)
         else:
             require(not any(os.path.lexists(p / ".git") for p in root.parents))
             origin = directory = ""
