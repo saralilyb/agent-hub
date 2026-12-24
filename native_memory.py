@@ -11,7 +11,13 @@ def main():
     sys.path.insert(0, str(root))
     action, *args = sys.argv[1:]
     home = root.parents[1]
-    if action == "yuu" and not args:
+    if action == "diagnostics" and not args:
+        import json
+
+        from clients.native.diagnostics import summary
+
+        print(json.dumps(summary(home), indent=2))
+    elif action == "yuu" and not args:
         from clients.native.service import yuu
 
         yuu(home)

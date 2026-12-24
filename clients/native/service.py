@@ -20,6 +20,7 @@ from memory_proxy.guards import BANK, TOKEN, Refused, checked, fields, require
 from memory_proxy.ledger import Ledger
 from memory_proxy.server import unique, upstream_api
 
+from . import diagnostics
 from .backend import Backend
 from .broker import Broker
 from .protocol import BUFFER, encode
@@ -127,6 +128,7 @@ class Request(socketserver.StreamRequestHandler):
             response = self.server.broker.handle(peer, message)
             reply = {"ok": True, "value": response}
             label = "accepted"
+            diagnostics.observe(self.server.home, peer[0], message, response)
         except Refused as exc:
             label = "refused-" + str(exc.status)
         except Exception:
@@ -153,6 +155,7 @@ def endpoint(home, broker, identify, observer=None):
         path.unlink()
     with Endpoint(str(path), Request) as server:
         path.chmod(0o600)
+        server.home = home
         server.identify = identify
         server.broker = broker
         server.observer = observer

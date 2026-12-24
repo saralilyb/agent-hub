@@ -7,15 +7,16 @@ import sys
 import time
 from pathlib import Path
 
-from memory_proxy.guards import require
+from memory_proxy.guards import Refused, require
 from memory_proxy.server import unique
 
-from . import antigravity
+from . import antigravity, diagnostics
 from .protocol import (
     BUFFER,
     GUIDANCE,
     NAME,
     NOTICE,
+    TriggerDenied,
     encode,
     event,
     invocation,
@@ -46,6 +47,10 @@ def denial(engine):
     }
 
 
+class NegativeReply(Refused):
+    """The local broker sent a negative envelope, with no reason disclosed."""
+
+
 def exchange(home, request, timeout):
     raw = encode(request).encode()
     require(len(raw) < 16000)
@@ -56,6 +61,8 @@ def exchange(home, request, timeout):
         line = sock.makefile("rb").readline(BUFFER)
     require(line.endswith(b"\n"))
     response = json.loads(line, object_pairs_hook=unique)
+    if response.get("ok") is False:
+        raise NegativeReply()
     require(response.get("ok") is True)
     return response["value"]
 
@@ -187,23 +194,33 @@ def dispatch(home, engine, req):
     elif method == "ping":
         output = {}
     elif method == "tools/call":
+        failure = "metadata_denied"
         try:
             if engine == "antigravity":
                 message = antigravity.invocation(params, os.environ)
             else:
                 message = invocation(engine, params, os.environ)
+            failure = "workspace_unavailable"
             message["cwd"] = working_directory(home, engine)
             require(message["cwd"])
+            failure = "transport_error"
             response = exchange(home, message, 75)
             output = {
                 "content": [{"type": "text", "text": encode(response)}],
                 "isError": False,
             }
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, TriggerDenied):
+                failure = "trigger_denied"
+            elif isinstance(exc, NegativeReply):
+                failure = "broker_negative"
             output = {
                 "isError": True,
                 "content": [{"type": "text", "text": UNAVAILABLE}],
             }
+        if isinstance(params, dict) and params.get("name") is not None:
+            events = ("attempt", failure) if output["isError"] else ("attempt",)
+            diagnostics.count(home, engine, params.get("name"), *events)
     else:
         return dict(result, error={"code": -32601, "message": "Unknown method"})
     return dict(result, result=output)

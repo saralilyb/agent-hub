@@ -4,7 +4,7 @@ import json
 import re
 import uuid
 
-from memory_proxy.guards import digest, fields, require
+from memory_proxy.guards import Refused, digest, fields, require
 
 NAME = "project_memory"
 PREFIX = "mcp__" + NAME + "__"
@@ -91,6 +91,8 @@ def clean_root(data):
                 "agent_id",
                 "agent_type",
                 "parent_thread_id",
+                "parent_turn_id",
+                "initiating_agent_path",
                 "subagent_kind",
                 "forked_from_thread_id",
                 "parent_session_id",
@@ -154,6 +156,10 @@ def event(engine, data, env):
     return result
 
 
+class TriggerDenied(Refused):
+    """A known or unknown trigger outside the interactive allowlist."""
+
+
 def invocation(engine, params, env):
     """Client metadata is outside model-controlled tool arguments."""
     meta = params["_meta"]
@@ -168,8 +174,15 @@ def invocation(engine, params, env):
         require(
             sid == meta["sessionId"] == turn["thread_id"] == turn["session_id"]
             and turn.get("thread_source", "user") == "user"
-            and turn.get("turn_trigger", "user") == "user"
         )
+        # Desktop and iOS label the human action, not the author's role.
+        # Keep the missing-trigger behavior of earlier interactive clients.
+        if turn.get("turn_trigger", "user") not in (
+            "user",
+            "composer",
+            "remote_ios",
+        ):
+            raise TriggerDenied()
         prompt = uid(turn["turn_id"])
         use = call_id(meta["callId"])
     else:

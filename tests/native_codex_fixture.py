@@ -206,7 +206,7 @@ class _App:
         )
         return result["thread"]["id"]
 
-    def turn(self, thread, prompt, calls, marker):
+    def turn(self, thread, prompt, calls, marker, *, trigger=None):
         """Run a single sequential tool script, returning only safe metadata."""
         if not calls or not marker:
             raise ValueError("Expected test calls and a nonempty marker")
@@ -227,6 +227,7 @@ class _App:
                 {
                     "threadId": thread,
                     "input": [{"type": "text", "text": prompt}],
+                    **({"turnTrigger": trigger} if trigger is not None else {}),
                 },
             )
             obs.turn_id = result["turn"]["id"]

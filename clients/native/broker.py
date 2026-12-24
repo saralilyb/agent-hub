@@ -243,6 +243,8 @@ class Broker:
                 )
                 ctx.session.delivered = ticket.seq
             ticket.posted = True
+            if ticket.seq:
+                return {"ok": True, "thought_confirmed": True}
         return {"ok": True}
 
     def _notice(self, key, ctx, req, space):
