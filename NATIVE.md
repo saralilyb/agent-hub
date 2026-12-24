@@ -53,6 +53,59 @@ histories have independent lifetimes.
 | Legacy tools | Enrolled client hooks deny ordinary `hub` and `agent_hub` calls to legacy Hindsight tools ending in `_dev` or `_shared`. This is an extra client guard. It cannot revoke grants on a separate Hub or protect clients with hooks disabled. |
 | Failure | Optional hooks fail quietly. A refused tool returns an unavailable result. Stay in the project and check local evidence. Use a fresh thread after a proxy restart if there is no witnessed resume. |
 
+### Interactive clients
+
+Codex accepts the user thread source with `composer` (desktop), `remote_ios`
+(phone), `user` or the older omitted trigger. A trigger is a classification.
+It cannot establish identity or give a delegate permission. Keep the thread,
+workspace, signed peer and one-use ticket checks. Reconnect, automation,
+batch and unknown triggers remain ineligible. Claude Code follows its own
+normal permission flow and matches the signed session and tool-use ID.
+
+Exercise the actual labels in addition to app-server defaults. For an
+ordinary-use check, open a new conversation with the normal profile in
+an enrolled folder. Ask a substantive project question without naming
+memory or a tool. Verify the matching source in the tool result. Record
+separately any permission interaction, explicit recall or scripted call.
+A tool appearing in the catalog cannot establish autonomous retrieval.
+
+### Local diagnostics
+
+Use the installed program from the active user LaunchAgent on each Mac.
+For example, in a POSIX shell on Athena use the following command.
+Substitute `sh.slb.agent-memory` for the label on Yuu.
+
+```sh
+label=sh.slb.hindsight.authz
+plist="$HOME/Library/LaunchAgents/$label.plist"
+program=$(/usr/bin/plutil -extract ProgramArguments.3 raw "$plist") &&
+    /usr/bin/python3 -I -B "$program" diagnostics
+```
+
+The read-only command shows the last 14 UTC dates. The next successful
+increment prunes older dates from the private `diagnostics.sqlite` file.
+Each row contains a UTC day, client, action, event and count. No identifiers,
+paths, project names, prompts, arguments or results enter these counters.
+No new telemetry is sent off the Mac. The counters are best effort. A
+busy, damaged or unsafe file must never change a memory operation.
+
+| Counter | What it establishes |
+|---|---|
+| `guidance_offered`, `ticket_issued` | The broker accepted the prompt or pre-hook. The model may still skip recall or encounter a permission check. |
+| `attempt` | A tool request reached the local MCP adapter and finished processing, including failures. |
+| `trigger_denied`, `metadata_denied`, `workspace_unavailable` | A local check failed before contacting the broker. |
+| `broker_negative`, `transport_error` | The broker replied negatively, or the exchange failed. A negative reply can include policy and upstream failures. |
+| `broker_result`, `receipt_confirmed` | The broker produced a result, or the signed post-hook confirmed the exact result. |
+| `active_session_read`, `recall_with_sources` | A read with a Session or a recall with original passages. These count calls. |
+| `retain_verified`, `retain_unverified` | The returned save result had verified storage or lacked that proof. Repeating the same write can count again. |
+| `notice_ready`, `thought_returned`, `thought_confirmed` | A notice became available, a result included cited advice, or a matching post-hook confirmed its receipt. None establishes a change of mind. |
+
+Counts can span simultaneous conversations. They include verification
+traffic and cannot identify which calls a user requested. Compare a
+baseline with the next snapshot and corroborate it with the test client's
+own events. An older MCP process can still be running after a deployment.
+Use a fresh client and check its active command before diagnosing gaps.
+
 ### Late results
 
 The synchronous post-hook confirms the actual tool response by digest.
@@ -105,6 +158,7 @@ are owner-only. Keep data files and the Unix socket at mode 0600.
 | `yuu-projects.json` | Optional operator inventory of Git projects present only on Yuu. It grants no local checkout or client access. |
 | `approved/<bank>.json` | Bank creation timestamp. Keep the operator-only `.enroll` request and exclusive `.attempt` marker. They prevent reassignment and automatic second upserts. |
 | `releases/<digest>/` | Reviewed, content-addressed Python runtime. The entry point runs under the system Python with `-I -B`. No checkout imports or package installation. |
+| `diagnostics.sqlite` | Per-Mac daily aggregate counts for Codex and Claude Code. See [local diagnostics](#local-diagnostics). |
 | `receipts.sqlite` | Session lifecycle, operation IDs, hashes, attribution, correction links and hashed native thread boundaries. Protect this metadata. |
 | `backup/` | Original launch definition, managed hook sources and hashes for checking changes. Full user authentication profiles are excluded. |
 

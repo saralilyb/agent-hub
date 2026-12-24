@@ -21,6 +21,7 @@ RUNTIME = (
             "antigravity",
             "backend",
             "broker",
+            "diagnostics",
             "keychain",
             "peer",
             "protocol",
