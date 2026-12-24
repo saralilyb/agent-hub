@@ -32,16 +32,21 @@ class Backend(SessionBackend):
         self.clock = clock
         self.task = threading.local()
         if pins is not None:
+            self.upstream = banks.scoped(
+                upstream, pins, check=self._check_request
+            )
 
-            def guarded(method, path, data=None):
-                # Pin validation itself involves several HTTP requests. Check
-                # the original call deadline again before the actual mutation.
-                current = getattr(self.task, "current", None)
-                if current is not None:
-                    require(current())
-                return upstream(method, path, data)
+    def _check_request(self):
+        # Pin validation itself can take several network round trips.
+        current = getattr(self.task, "current", None)
+        if current is not None:
+            require(current())
 
-            self.upstream = banks.scoped(guarded, pins)
+    def _before_note(self, session):
+        current = self.task.current
+        if hasattr(current, "verify_workspace"):
+            current.verify_workspace()
+        self._check(session)
 
     @contextmanager
     def _authorized(self, current):
@@ -136,15 +141,7 @@ class Backend(SessionBackend):
         require(current())
         if action == "retain":
             require(session.bound.write)
-            caller = self._caller(session)
-
-            def scoped(method, path, data=None):
-                require(current())
-                return caller(method, path, data)
-
-            result = notes.retain(
-                scoped, self.ledger, session.bound, args, int(self.clock()), 30
-            )
+            result = self._retain(session, args, 30)
             # The API accepts asynchronous writes. A receipt is not proof.
             end = time.monotonic() + 24
             while (
@@ -154,14 +151,7 @@ class Backend(SessionBackend):
                 and current()
             ):
                 time.sleep(1)
-                result = notes.retain(
-                    scoped,
-                    self.ledger,
-                    session.bound,
-                    args,
-                    int(self.clock()),
-                    30,
-                )
+                result = self._retain(session, args, 30)
         else:
             result = self._read(session, action, args)
         self._check(session)

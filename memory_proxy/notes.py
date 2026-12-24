@@ -78,17 +78,20 @@ def query(call, action, args):
             continue
         checked(source, DOCUMENT)
         checked(chunk, CHUNK)
+        note = source.startswith(("hub-note-", "project-note-"))
+        attribution = (
+            attributed(row.get("metadata"), part["text"]) if note else {}
+        )
+        if note and not attribution:
+            # A later record for this same chunk may carry its metadata.
+            continue
         original = {
             "document_id": source,
             "chunk_id": chunk,
-            "text": excerpt(part["text"], 12000),
+            "text": note_excerpt(part["text"], attribution, 12000),
             "passage_sha256": sha(part["text"]),
         }
-        if source.startswith(("hub-note-", "project-note-")):
-            attribution = attributed(row.get("metadata"), part["text"])
-            if not attribution:
-                continue
-            original.update(attribution)
+        original.update(attribution)
         originals.append(original)
         seen.add(chunk)
     truncated = bool(result.get("source_facts_truncated"))
@@ -102,7 +105,16 @@ def query(call, action, args):
 def facts(records):
     output = []
     for row in records:
-        fact = {"text": excerpt(row["text"])}
+        # An extracted fact is normally a paraphrase. Permit the generated
+        # correction suffix only for the exact, attributed note body.
+        text = row["text"]
+        source = row.get("document_id")
+        meta = {}
+        if isinstance(source, str) and source.startswith(
+            ("hub-note-", "project-note-")
+        ):
+            meta = attributed(row.get("metadata"), text)
+        fact = {"text": note_excerpt(text, meta)}
         for key in ("id", "document_id", "chunk_id", "type"):
             if row.get(key):
                 pattern = CHUNK if key == "chunk_id" else DOCUMENT
@@ -136,6 +148,28 @@ def attributed(metadata, text):
     if metadata.get("supersedes"):
         result["supersedes"] = checked(metadata["supersedes"], DOCUMENT)
     return result
+
+
+def note_excerpt(text, attribution, limit=4000):
+    """An attributed correction ends with a generated 49-character ID.
+
+    Screen everything else and retain the exact body its hash attests to.
+    Neither free-form text nor note input gets a long-token exception.
+    """
+    prior = attribution.get("supersedes")
+    if (
+        attribution.get("kind") == "correction"
+        and prior
+        and re.fullmatch(
+            r"project-note-[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}"
+            r"-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+            prior,
+        )
+        and text.endswith("\nSupersedes: " + prior)
+    ):
+        excerpt(text[: -len(prior)], limit - len(prior))
+        return text
+    return excerpt(text, limit)
 
 
 def revisions(call, ledger, bank, data):
@@ -186,7 +220,7 @@ def revisions(call, ledger, bank, data):
             )
             item = {
                 "document_id": newer,
-                "text": excerpt(text),
+                "text": note_excerpt(text, meta),
                 "document_sha256": expected,
                 "updated_at": excerpt(record["updated_at"], 64),
                 **meta,
@@ -224,7 +258,7 @@ def citation(call, source):
     return {
         **attribution,
         "document_id": doc_id,
-        "text": excerpt(quote),
+        "text": note_excerpt(quote, attribution),
         "updated_at": excerpt(original["updated_at"], 64),
         "document_sha256": sha(body),
     }
@@ -317,46 +351,69 @@ def lookup(call, op):
     return result["status"]
 
 
-def retain(call, ledger, binding, args, now, limit):
+class _Claimed(Exception):
+    """Another request won the race after our read-only preflight."""
+
+
+def retain(call, ledger, binding, args, now, limit, *, submit=None):
     require(binding.write)
     body = make_note(binding, args)
     item = body["items"][0]
     op, doc_id = body["operation_id"], item["document_id"]
     if prior := args["supersedes"]:
         document(call, prior)
-    state = ledger.reserve(op, binding.principal, digest(body), now, limit)
-    status = lookup(call, op) if state != "new" else "not_found"
+    claim = op, binding.principal, digest(body), now, limit
+    state = ledger.reserve(*claim, check_only=True)
+    status = "not_found" if state == "available" else lookup(call, op)
     accepted = state == "accepted" or status != "not_found"
     if status == "not_found":
         # Operations expire. Never overwrite a matching or conflicting
         # document after losing a response, or after restoring the ledger.
         try:
-            prior = document(call, doc_id)
+            existing = document(call, doc_id)
         except Refused as exc:
             if exc.status != 404:
                 raise
-        else:
-            verify_item(prior, item)
+            existing = None
+        if existing is not None:
+            # A restored ledger must not pin a mismatched caller's body.
+            verify_item(existing, item)
+            if state == "available":
+                ledger.reserve(*claim)
             status = "completed"
             accepted = True
-    if not accepted and state == "new":
-        if args["supersedes"]:
-            # Suppress stale advice even if the client disconnects after
-            # submission. Only a verified receipt can complete this link.
-            ledger.revision(binding.bank, sha(args["supersedes"]), doc_id, "")
-        # Hindsight also deduplicates async operations by client UUID.
-        result = call("POST", "memories", body)
-        require(
-            result.get("success") is True
-            and result.get("async") is True
-            and result.get("operation_id") == op
-            and result.get("bank_id") == binding.bank
-            and result.get("items_count") == 1,
-            502,
-        )
-        ledger.accepted(op)
-        accepted = True
-        status = lookup(call, op)
+    if not accepted and state == "available":
+        pending = (binding.bank, sha(prior), doc_id) if prior else None
+
+        def claim_once():
+            nonlocal state
+            # The real transport calls this after the final pin and
+            # authority checks. Never clear a possibly submitted operation.
+            state = ledger.reserve(*claim, pending=pending)
+            if state != "new":
+                raise _Claimed
+
+        try:
+            if submit is None:
+                claim_once()
+                result = call("POST", "memories", body)
+            else:
+                result = submit(body, claim_once)
+        except _Claimed:
+            accepted = state == "accepted"
+        else:
+            require(
+                state == "new"
+                and result.get("success") is True
+                and result.get("async") is True
+                and result.get("operation_id") == op
+                and result.get("bank_id") == binding.bank
+                and result.get("items_count") == 1,
+                502,
+            )
+            ledger.accepted(op)
+            accepted = True
+            status = lookup(call, op)
     if status != "not_found":
         ledger.accepted(op)
     receipt = {

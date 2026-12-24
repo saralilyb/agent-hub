@@ -17,8 +17,8 @@ from functools import partial
 from memory_proxy.guards import TOKEN, Binding, checked, fields, require, sha
 from memory_proxy.server import unique
 
-from .protocol import BUFFER, encode
-from .remote import PATH, roles, validate
+from .protocol import BUFFER, encode, validate
+from .remote import PATH, roles
 
 
 def sender(host):
@@ -210,6 +210,9 @@ class Link:
         watcher.start()
         try:
             require(current() and not session.revoked)
+            if action == "retain":
+                current.verify_workspace()
+                require(current() and not session.revoked)
             reply = self.send(session.key, body, 65)
             require(current() and not session.revoked)
             require(

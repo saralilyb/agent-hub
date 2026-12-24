@@ -221,6 +221,12 @@ def test_receipts_and_notices_are_distinct(engine):
             send("PostToolUse", **ticket, receipt=digest(encode(result)))
             assert totals(home) == {
                 (engine, "prompt", "guidance_offered"): 1,
+                (engine, "prompt", "opening_guidance"): 1,
+                (engine, "recall", "post_denied"): 1,
+                (engine, "recall", "turn_recalled"): 1,
+                (engine, "recall", "opening_recalled"): 1,
+                (engine, "recall", "turn_with_sources"): 1,
+                (engine, "recall", "opening_with_sources"): 1,
                 (engine, "recall", "ticket_issued"): 1,
                 (engine, "recall", "broker_result"): 1,
                 (engine, "recall", "active_session_read"): 1,

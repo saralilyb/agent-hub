@@ -23,11 +23,13 @@ RUNTIME = (
             "broker",
             "diagnostics",
             "keychain",
+            "metrics",
             "peer",
             "protocol",
             "remote",
             "remote_client",
             "service",
+            "tracing",
             "transport",
             "workspaces",
         )

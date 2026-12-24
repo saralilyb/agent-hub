@@ -10,8 +10,36 @@ from .protocol import TOOLS
 
 DAYS = 14
 CLIENTS = ("codex", "claude")
+REASONS = (
+    "no_session",
+    "wrong_peer",
+    "closed_turn",
+    "wrong_turn",
+    "workspace",
+    "no_ticket",
+    "used_ticket",
+    "expired_ticket",
+    "ticket_mismatch",
+    "duplicate_ticket",
+    "ticket_limit",
+    "write_policy",
+    "invalid_input",
+    "interrupted",
+    "conflict",
+    "rate_limit",
+    "backend",
+    "other",
+)
 EVENTS = (
     "guidance_offered",
+    "opening_guidance",
+    "turn_recalled",
+    "opening_recalled",
+    "turn_with_sources",
+    "opening_with_sources",
+    "post_denied",
+    *("pre_denied_" + reason for reason in REASONS),
+    *("call_denied_" + reason for reason in REASONS),
     "ticket_issued",
     "attempt",
     "metadata_denied",
@@ -87,17 +115,49 @@ def count(home, engine, tool, *events):
         pass
 
 
+def rejected(home, engine, message, reason):
+    """Count only failed tool stages from identified clients. No payloads."""
+    try:
+        tool = message.get("tool")
+        if tool not in TOOLS:
+            return
+        stage = message.get("event")
+        if stage == "PostToolUse":
+            count(home, engine, tool, "post_denied")
+        elif stage in ("PreToolUse", "call"):
+            prefix = "pre_denied_" if stage == "PreToolUse" else "call_denied_"
+            count(
+                home,
+                engine,
+                tool,
+                prefix + (reason if reason in REASONS else "other"),
+            )
+    except Exception:
+        pass
+
+
 def observe(home, engine, message, result):
     """Count only broker-accepted events. A notice is not a tool receipt."""
     try:
         name = message["event"]
         tool = message.get("tool")
         if name == "UserPromptSubmit" and result.get("active") is True:
-            count(home, engine, None, "guidance_offered")
+            events = ["guidance_offered"]
+            if result.get("opening") is True:
+                events.append("opening_guidance")
+            count(home, engine, None, *events)
         elif name == "PreToolUse":
             count(home, engine, tool, "ticket_issued")
         elif name == "PostToolUse":
             events = ["receipt_confirmed"]
+            if result.get("first_recall") is True:
+                events.append("turn_recalled")
+                if result.get("opening") is True:
+                    events.append("opening_recalled")
+            if result.get("first_sources") is True:
+                events.append("turn_with_sources")
+                if result.get("opening") is True:
+                    events.append("opening_with_sources")
             if result.get("thought_confirmed") is True:
                 events.append("thought_confirmed")
             count(home, engine, tool, *events)

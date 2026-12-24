@@ -15,6 +15,13 @@ The optional [terminal launcher](MEMORY.md) and its HTTP routes are separate.
    `project_memory` for substantive work. A lookup remains a model decision.
    Prefix a prompt with `[private]` or `[no-memory]` to deny this route
    for the turn. Earlier messages and results remain in the client.
+   Codex and Claude Code also receive a fixed MCP instruction to make
+   the first lookup before researching previous project decisions, only
+   when the current prompt hook offers memory. Claude Code can load the
+   read tool up front through
+   [tool search](https://code.claude.com/docs/en/mcp#scale-with-mcp-tool-search).
+   Catalog visibility confers no access. Startup sends no query, and
+   retrieved text appears only in untrusted tool results.
 2. `hindsight_recall` takes a short, nonsecret topic. Verify the relevant
    original passage, speaker, version and scope. A changed problem may
    warrant a new focused lookup. `hindsight_reflect` is a synthesis.
@@ -33,7 +40,18 @@ The optional [terminal launcher](MEMORY.md) and its HTTP routes are separate.
    normal client approval flow. Only a result with `stored=true` has
    matching document content, metadata and a valid source fact. To check
    an uncertain write, repeat exactly the same arguments in the same bank
-   and principal. Never invent a new ID to force it through.
+   and principal. Never invent a new ID to force it through. Use a short
+   request slug, one line per field and a short revision reference. Omit
+   `supersedes` unless you are recording a correction.
+
+The broker rechecks the project after waiting on another call and again
+before handing off a save. The final bank check and authorization happen
+before the ledger reserves the ID. A preflight failure therefore permits
+a new authorized attempt. A lost response after submission remains
+uncertain. An identical authorized call can check the existing operation
+and document without sending another write. A correction marks the old
+source as disputed in the same ledger transaction as the reservation.
+Only a verified document and source fact complete the correction.
 
 The native route sets `document=false`, `thoughts=true` and
 `index_tool_output=false` per Session. A bank's default Thoughts setting
@@ -92,6 +110,9 @@ busy, damaged or unsafe file must never change a memory operation.
 | Counter | What it establishes |
 |---|---|
 | `guidance_offered`, `ticket_issued` | The broker accepted the prompt or pre-hook. The model may still skip recall or encounter a permission check. |
+| `opening_guidance` | First prompt offered guidance since startup or witnessed resume. The prompt hook can precede a later trigger denial. |
+| `turn_recalled`, `turn_with_sources` | At most one confirmed recall and one confirmed result containing originals per turn. They can be different calls. |
+| `opening_recalled`, `opening_with_sources` | The same receipt checks restricted to the opening prompt. These count neither distinct people nor effects on decisions. |
 | `attempt` | A tool request reached the local MCP adapter and finished processing, including failures. |
 | `trigger_denied`, `metadata_denied`, `workspace_unavailable` | A local check failed before contacting the broker. |
 | `broker_negative`, `transport_error` | The broker replied negatively, or the exchange failed. A negative reply can include policy and upstream failures. |
@@ -105,6 +126,73 @@ traffic and cannot identify which calls a user requested. Compare a
 baseline with the next snapshot and corroborate it with the test client's
 own events. An older MCP process can still be running after a deployment.
 Use a fresh client and check its active command before diagnosing gaps.
+
+#### Diagnosing a refusal
+
+A signed client receives the same unavailable message for all denials.
+On the Mac where it ran, compare the local `pre_denied_*` (before ticket
+issuance), `call_denied_*` (tool invocation) and `post_denied` (receipt)
+counters. Read them alongside `attempt`, `ticket_issued` and
+`receipt_confirmed`. These aggregates cannot reconstruct a specific
+request. Never replay a private or refused action to recover a count.
+
+| Suffix | First thing to check |
+|---|---|
+| `no_session`, `wrong_peer` | Start a fresh conversation after a client or service change. |
+| `closed_turn`, `wrong_turn`, `interrupted` | A blocked, superseded or ended turn cannot authorize a call. |
+| `workspace` | Verify checkout, Git boundary, origin and directory pins. |
+| `no_ticket`, `expired_ticket`, `used_ticket`, `ticket_mismatch`, `duplicate_ticket`, `ticket_limit` | Check the pre-hook, permission timing and exact invocation. Keep one-use tickets. |
+| `invalid_input`, `write_policy` | Check the schema, nonsecret input limits and client role. |
+| `conflict`, `rate_limit`, `backend`, `other` | Check the ledger, bank and service. A conflict can also indicate a pin mismatch. A remote server may collapse causes into a single refusal. |
+
+#### Local OpenTelemetry
+
+For an offline OpenTelemetry snapshot, add `--otlp` after `diagnostics`.
+The command prints one line of OTLP JSON metrics on stdout. The gauge
+`project_memory.daily_events` uses the UTC day start as its bucket timestamp
+and only three labels, `client`, `action` and `event`. Today's counts are
+partial. Keep the two Mac snapshots separate. Replace matching buckets on
+refresh instead of adding them. An empty snapshot means no recorded rows.
+
+Check coverage by comparing counts before and after a known eligible turn.
+For example, `guidance_offered` without a new lookup `attempt` can mean the
+client skipped retrieval. Other simultaneous work can change these counts.
+This measures memory activity only. It enables no client tracing, creates no
+receiver and sends nothing to the permanent Hermes archive.
+
+For a live sample of native memory calls in ordinary clients, start
+`/usr/bin/python3 -I -B "$program" diagnostics --trace 60` on that Mac.
+Use 1–300 seconds. Ctrl-C ends the window early. The command prints one
+OTLP JSON trace envelope when done, with up to 256 independent spans.
+An idle window returns an empty envelope. An interrupted client, a full
+queue or a call crossing the window boundary can leave a gap.
+
+The observer opens only a temporary Unix datagram socket under the private
+`trace.v1` directory. Existing paths block startup. The broker transmits
+only fixed codes for client, memory action and outcome plus duration in
+whole milliseconds. The observer rounds the end time down to a second and
+generates fresh IDs. It adds no identifiers from the client or provider,
+links to no parent spans, and saves no trace files. Redirection or another
+collector changes that retention boundary. Other same-account processes
+can inject samples, so never use these traces to establish authorization.
+
+These spans time memory operations. They cannot show model requests or
+unrelated tools. A successful save call can still lack storage proof.
+Check `retain_verified` and `receipt_confirmed` separately.
+
+Only calls accepted by the broker or reaching a recognized backend
+failure qualify for a span. Earlier local denials remain in the aggregate
+counters. Never route these diagnostics to a permanent archive by default.
+
+#### Upgrades
+
+A listener that refuses anonymous calls can still have no paired grants.
+While the paired route is attached, the live broker publishes a private
+`paired.ready` signal with its PID and the local socket's device, inode
+and change time. Its presence alone grants nothing. Match the signal to
+the running listener and socket, require anonymous denial, and check real
+signed clients after an upgrade. A disconnected laptop is not evidence
+that the database needs restoration.
 
 ### Late results
 

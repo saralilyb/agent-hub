@@ -4,12 +4,25 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-from memory_proxy.guards import TOKEN, checked, digest, require
+from memory_proxy.guards import TOKEN, Refused, checked, digest, require
 
-from .protocol import TOOLS, call_id, encode, normalize, uid
+from .protocol import TOOLS, call_id, encode, uid, validate
 from .workspaces import Directory
 
 ENGINES = ("codex", "claude", "antigravity")
+
+
+class Rejected(Refused):
+    """Local diagnostic only. Neither the reason nor the request goes out."""
+
+    def __init__(self, reason, status=403):
+        super().__init__(status)
+        self.reason = reason
+
+
+def check(condition, reason):
+    if not condition:
+        raise Rejected(reason)
 
 
 @dataclass
@@ -22,6 +35,7 @@ class Ticket:
     seq: int = 0
     session: str = ""
     posted: bool = False
+    sources: bool = False
     poll_after: float = 0
     poll_until: float = 0
     step: int = -1
@@ -43,6 +57,7 @@ class Authorization:
 
     check: object
     expires: float
+    verify_workspace: object
 
     def __call__(self):
         return self.check()
@@ -56,6 +71,10 @@ class Context:
     session: object = None
     watch: object = None
     turn: str = ""
+    opening: bool = False
+    prompted: bool = False
+    recalled: bool = False
+    sourced: bool = False
     tickets: dict = field(default_factory=dict)
     seen: set = field(default_factory=set)
     io: object = field(default_factory=threading.Lock)
@@ -64,6 +83,7 @@ class Context:
 
     def stop(self):
         self.turn = ""
+        self.opening = self.recalled = self.sourced = False
         self.watch = None
         self.tickets.clear()
 
@@ -158,17 +178,30 @@ class Broker:
         self.active[key] = ctx
         return {"registered": True}
 
+    def _bound_context(self, key, peer):
+        ctx = self.active.get(key)
+        check(ctx, "no_session")
+        check(ctx.peer == peer, "wrong_peer")
+        return ctx
+
+    @staticmethod
+    def _pending(ctx, token):
+        ticket = ctx.tickets.get(call_id(token))
+        check(ticket, "no_ticket")
+        check(not ticket.spent, "used_ticket")
+        return ticket
+
     def _witness(self, peer, key, req):
         # Reject duplicates before touching the established conversation.
         require(peer[0] == "codex" and req["event"] == "call")
         with self.lock:
-            ctx = self.active.get(key)
-            require(ctx and ctx.peer == peer and ctx.directory)
-            require(ctx.turn and ctx.turn == uid(req["turn"]))
-            ticket = ctx.tickets.get(call_id(req["call"]))
-            require(ticket and not ticket.spent)
-            require(ticket.directory == ctx.directory)
-        require(ctx.directory.matches(req["cwd"]))
+            ctx = self._bound_context(key, peer)
+            check(ctx.directory, "workspace")
+            check(ctx.turn, "closed_turn")
+            check(ctx.turn == uid(req["turn"]), "wrong_turn")
+            ticket = self._pending(ctx, req["call"])
+            check(ticket.directory == ctx.directory, "workspace")
+        check(ctx.directory.matches(req["cwd"]), "workspace")
         return ctx, ticket
 
     def _ticket(self, ctx, engine, req, now):
@@ -186,12 +219,13 @@ class Broker:
             ]
             require(len(pending) == 1)
             token = pending[0]
-        ticket = ctx.tickets[call_id(token)]
-        require(not ticket.spent and ticket.expires > now)
+        ticket = self._pending(ctx, token)
+        check(ticket.expires > now, "expired_ticket")
         ticket.spent = True
-        require(
+        check(
             ticket.method == method
-            and ticket.fingerprint == digest(req["args"])
+            and ticket.fingerprint == digest(req["args"]),
+            "ticket_mismatch",
         )
         return ticket
 
@@ -209,7 +243,9 @@ class Broker:
             if req["blocked"] is not False or duplicate:
                 return {"active": False}
             ctx.turn = turn
-            return {"active": True}
+            ctx.opening = not ctx.prompted
+            ctx.prompted = True
+            return {"active": True, "opening": ctx.opening}
         if name == "Stop":
             ctx.stop()
             return {"active": False}
@@ -218,10 +254,10 @@ class Broker:
         fingerprint = checked(req["fingerprint"], TOKEN)
         require(method in TOOLS)
         if name == "PreToolUse":
-            require(len(ctx.tickets) < 256)
+            check(len(ctx.tickets) < 256, "ticket_limit")
             if token in ctx.tickets:
                 ctx.stop()
-                require(False)
+                raise Rejected("duplicate_ticket")
             ticket = Ticket(method, fingerprint, now + 90)
             if ctx.directory and req["cwd"] == ctx.directory.path:
                 ticket.directory = Directory.observe(req["cwd"])
@@ -243,8 +279,18 @@ class Broker:
                 )
                 ctx.session.delivered = ticket.seq
             ticket.posted = True
+            receipt = {"ok": True}
             if ticket.seq:
-                return {"ok": True, "thought_confirmed": True}
+                receipt["thought_confirmed"] = True
+            if method == "hindsight_recall" and not ctx.recalled:
+                ctx.recalled = True
+                receipt["first_recall"] = True
+                receipt["opening"] = ctx.opening
+            if ticket.sources and not ctx.sourced:
+                ctx.sourced = True
+                receipt["first_sources"] = True
+                receipt["opening"] = ctx.opening
+            return receipt
         return {"ok": True}
 
     def _notice(self, key, ctx, req, space):
@@ -324,7 +370,7 @@ class Broker:
             space = self.registry.lookup(cwd)
             if name in ("SessionStart", "UserPromptSubmit", "call"):
                 space.verify()
-        except Exception:
+        except Exception as error:
             with self.lock:
                 ctx = self.active.get(key)
                 if (
@@ -340,32 +386,33 @@ class Broker:
                     )
                 ):
                     self._remove(key)
+            if isinstance(error, Refused):
+                raise Rejected("workspace", error.status) from None
             raise
         with self.lock:
             now = self.clock()
             if name == "SessionStart":
                 return self._start(key, peer, space, req["source"], now, cwd)
-            ctx = self.active[key]
+            ctx = self._bound_context(key, peer)
             if witnessed:
-                require(ctx is witnessed)
-                require(ctx.tickets.get(req["call"]) is proof)
-            require(ctx.peer == peer)
+                check(ctx is witnessed, "no_session")
+                check(ctx.tickets.get(req["call"]) is proof, "no_ticket")
             if name == "SessionEnd" or space != ctx.workspace:
                 self._remove(key)
-                require(name == "SessionEnd")
+                check(name == "SessionEnd", "workspace")
                 return {"closed": True}
             if ctx.idle <= now:
                 ctx.stop()
                 self._retire(ctx)
-                require(name == "UserPromptSubmit")
+                check(name == "UserPromptSubmit", "closed_turn")
             if name not in ("Notice", "Pulse"):
                 ctx.idle = now + 4 * 3600
             if name != "UserPromptSubmit":
-                require(ctx.turn)
+                check(ctx.turn, "closed_turn")
                 if engine != "antigravity" and not (
                     engine == "claude" and name == "call"
                 ):
-                    require(ctx.turn == uid(req["turn"]))
+                    check(ctx.turn == uid(req["turn"]), "wrong_turn")
             if name not in ("call", "Notice", "Pulse"):
                 return self._observe(ctx, req, now)
             turn = ctx.turn
@@ -373,9 +420,8 @@ class Broker:
                 ticket = self._ticket(ctx, engine, req, now)
                 expires = min(ticket.expires, now + 70)
                 action = TOOLS[req["tool"]]
-                args = normalize(action, req["args"])
                 if action == "retain":
-                    require(engine in self.writes)
+                    check(engine in self.writes, "write_policy")
 
         if name != "call":
             return self._notice(key, ctx, req, space)
@@ -389,20 +435,26 @@ class Broker:
             )
 
         def authorized():
-            if witnessed:
-                try:
+            if not current():
+                return False
+            try:
+                if witnessed:
                     require(witnessed.directory.matches(req["cwd"]))
-                    require(self.registry.lookup(cwd) == space)
+                # Named paths can also acquire an intervening Git root.
+                require(self.registry.lookup(cwd) == space)
+                if not space.origin:
                     space.verify()
-                except Exception:
-                    return False
+            except Exception:
+                return False
             return current()
 
         with ctx.io:
             # A slow earlier call can outlast a directory or Git change.
-            require(authorized())
+            check(authorized(), "interrupted")
+            if space.origin:
+                space.verify()
             with self.lock:
-                require(current())
+                check(current(), "interrupted")
                 session = ctx.session
                 if not session or session.expires <= self.clock():
                     self._retire(ctx)
@@ -415,14 +467,33 @@ class Broker:
                     ctx.idle,
                     self.clock() + deadline - time.monotonic(),
                 )
-            output = self.backend.execute(
-                session, action, args, Authorization(authorized, until)
-            )
+            try:
+                args = validate(session.bound, action, req["args"])
+            except Refused as exc:
+                raise Rejected("invalid_input", exc.status) from None
+            try:
+                output = self.backend.execute(
+                    session,
+                    action,
+                    args,
+                    Authorization(authorized, until, space.verify),
+                )
+            except Refused as exc:
+                if not authorized():
+                    raise Rejected("interrupted", exc.status) from None
+                reason = {
+                    409: "conflict",
+                    429: "rate_limit",
+                }.get(exc.status, "backend")
+                raise Rejected(reason, exc.status) from None
             space.verify()
-            require(authorized())
+            check(authorized(), "interrupted")
             with self.lock:
-                require(current() and session is ctx.session)
+                check(current() and session is ctx.session, "interrupted")
                 ticket.result = digest(encode(output))
+                ticket.sources = action == "recall" and bool(
+                    output.get("originals")
+                )
                 ticket.session = session.sid
                 ticket.seq = output.get("untrusted_advice", {}).get("seq", 0)
                 if ticket.seq or output.get("checking") is False:
