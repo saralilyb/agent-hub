@@ -15,11 +15,16 @@ The optional [terminal launcher](MEMORY.md) and its HTTP routes are separate.
    `project_memory` for substantive work. A lookup remains a model decision.
    Prefix a prompt with `[private]` or `[no-memory]` to deny this route
    for the turn. Earlier messages and results remain in the client.
-   Codex and Claude Code also receive a fixed MCP instruction to make
-   the first lookup before researching previous project decisions, only
-   when the current prompt hook offers memory. Claude Code can load the
+   The MCP server advertises a first-lookup instruction for Codex and
+   Claude Code. It can arrive after the first model request and applies
+   only when this turn’s hook offers memory. Claude Code can load the
    read tool up front through
    [tool search](https://code.claude.com/docs/en/mcp#scale-with-mcp-tool-search).
+   The eligible Claude prompt hook also names the exact read tool and
+   requests it before file or shell work, even for a brief question.
+   This covers interactive Code Mode without relying on startup instructions.
+   Private turns, opt-outs and unrelated chat should skip retrieval.
+   Reuse evidence for a continuation it already covers.
    Catalog visibility confers no access. Startup sends no query, and
    retrieved text appears only in untrusted tool results.
 2. `hindsight_recall` takes a short, nonsecret topic. Verify the relevant
@@ -86,6 +91,14 @@ an enrolled folder. Ask a substantive project question without naming
 memory or a tool. Verify the matching source in the tool result. Record
 separately any permission interaction, explicit recall or scripted call.
 A tool appearing in the catalog cannot establish autonomous retrieval.
+In Claude Code, distinguish searching for the tool from using it. Check
+a fresh project question and a new topic in an ongoing conversation.
+Match the actual tool result, active Session and response digest confirmed
+by the signed client. Check whether file work preceded the lookup and whether
+the answer used a source. A local model gateway uses ordinary tools even
+with the [Code Mode](https://code.claude.com/docs/en/code-mode) setting on.
+Test Code Mode separately in the interactive client. Keep its permission
+rules in place and use only new questions and approved evidence.
 
 ### Local diagnostics
 
