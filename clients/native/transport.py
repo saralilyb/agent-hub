@@ -13,6 +13,7 @@ from memory_proxy.server import unique
 from . import antigravity, diagnostics
 from .protocol import (
     BUFFER,
+    CLAUDE_GUIDANCE,
     GUIDANCE,
     NAME,
     NOTICE,
@@ -150,12 +151,13 @@ def hook(home, engine, background=False):
             print(encode(antigravity.guidance()))
             return
         # Never put retrieved material in a system or developer message.
+        guidance = CLAUDE_GUIDANCE if engine == "claude" else GUIDANCE
         print(
             encode(
                 {
                     "hookSpecificOutput": {
                         "hookEventName": "UserPromptSubmit",
-                        "additionalContext": GUIDANCE,
+                        "additionalContext": guidance,
                     }
                 }
             )
