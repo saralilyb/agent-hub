@@ -7,7 +7,7 @@ import time
 import uuid
 from dataclasses import dataclass, field, replace
 
-from . import notes
+from . import banks, notes
 from .guards import (
     TOKEN,
     Binding,
@@ -86,13 +86,17 @@ class SessionBackend:
     def _caller(self, launch):
         bank = launch.bound.bank
 
-        def call(method, suffix, payload=None):
+        def call(method, suffix, payload=None, *, before_send=None):
             self._check(launch)
-            status, data = self.upstream(
-                method,
-                f"/v1/default/banks/{bank}/{suffix}",
-                payload,
-            )
+            path = f"/v1/default/banks/{bank}/{suffix}"
+            if isinstance(self.upstream, banks.Pinned):
+                status, data = self.upstream(
+                    method, path, payload, before_send=before_send
+                )
+            else:
+                if before_send is not None:
+                    before_send()
+                status, data = self.upstream(method, path, payload)
             self._check(launch)
             if status in (404, 409):
                 raise Refused(status)
@@ -101,6 +105,29 @@ class SessionBackend:
             return data
 
         return call
+
+    def _before_note(self, launch):
+        self._check(launch)
+
+    def _retain(self, launch, args, limit):
+        call = self._caller(launch)
+
+        def submit(body, claim):
+            def commit():
+                self._before_note(launch)
+                claim()
+
+            return call("POST", "memories", body, before_send=commit)
+
+        return notes.retain(
+            call,
+            self.ledger,
+            launch.bound,
+            args,
+            int(self.clock()),
+            limit,
+            submit=submit,
+        )
 
     def _advice(self, launch, data):
         call = self._caller(launch)
@@ -327,9 +354,7 @@ class Gateway(SessionBackend):
         else:
             require(launch.confirmed)
             if action == "retain":
-                data = notes.retain(
-                    call, self.ledger, b, args, int(self.clock()), limit
-                )
+                data = self._retain(launch, args, limit)
             else:
                 if action == "recall" and launch.topic_hash:
                     self._focus(launch, args)

@@ -5,17 +5,14 @@ credential covers one engine and project. Each handle covers one Session.
 Only credential hashes live on Athena. The existing ledger owns cleanup.
 """
 
-import re
 import secrets
 import threading
 import time
 from dataclasses import dataclass, field
 
-from memory_proxy import notes
 from memory_proxy.guards import (
     BANK,
     TOKEN,
-    brief,
     checked,
     digest,
     fields,
@@ -24,7 +21,7 @@ from memory_proxy.guards import (
 )
 
 from .broker import ENGINES
-from .protocol import TOOLS, normalize
+from .protocol import validate
 from .workspaces import DOTFILES, DOTFILES_YUU, project_origin
 
 PATH = "/memory/native/v1"
@@ -106,27 +103,6 @@ def roles(rows, identities, writes, *, client=False):
         seen.add((engine, bank))
         keys.add(key)
         yield key, (engine, bank, write)
-
-
-def validate(bound, action, args):
-    """Reject malformed and sensitive topics on both sides of the link."""
-    require(action in TOOLS.values())
-    args = normalize(action, args)
-    if action == "retain":
-        require(bound.write)
-        notes.make_note(bound, args)
-        # Do not send credential-shaped strings in identifiers. The normal
-        # project note IDs exceed the generic long-token limit.
-        brief(args["request_id"])
-        prior = args["supersedes"]
-        if prior and not re.fullmatch(
-            r"(?:project|hub)-note-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",
-            prior,
-        ):
-            brief(prior)
-    elif action != "status":
-        notes.check_query(args)
-    return args
 
 
 @dataclass

@@ -176,7 +176,18 @@ class Ledger:
                 (sid,),
             )
 
-    def reserve(self, op, author, body_hash, now, limit):
+    def reserve(
+        self,
+        op,
+        author,
+        body_hash,
+        now,
+        limit,
+        *,
+        check_only=False,
+        pending=None,
+    ):
+        """A preflight can check quota and conflicts but never claim a write."""
         with self.transaction() as db:
             row = db.execute(
                 "SELECT body_hash,accepted FROM note WHERE id=?",
@@ -190,10 +201,20 @@ class Ledger:
                 (author, now - 3600),
             ).fetchone()
             require(count < limit, 429)
+            if check_only:
+                return "available"
             db.execute(
                 "INSERT INTO note(id,author,body_hash,created) VALUES(?,?,?,?)",
                 (op, author, body_hash, now),
             )
+            if pending:
+                # A correction must suppress stale advice in the same
+                # transaction that prevents a second submission.
+                db.execute(
+                    "INSERT INTO revision VALUES(?,?,?,'') "
+                    "ON CONFLICT(bank,prior_hash,new_id) DO NOTHING",
+                    pending,
+                )
             return "new"
 
     def accepted(self, op):

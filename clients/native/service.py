@@ -10,7 +10,9 @@ import json
 import os
 import socketserver
 import stat
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -20,9 +22,9 @@ from memory_proxy.guards import BANK, TOKEN, Refused, checked, fields, require
 from memory_proxy.ledger import Ledger
 from memory_proxy.server import unique, upstream_api
 
-from . import diagnostics
+from . import diagnostics, tracing
 from .backend import Backend
-from .broker import Broker
+from .broker import Broker, Rejected
 from .protocol import BUFFER, encode
 from .workspaces import Registry
 
@@ -120,24 +122,53 @@ class Request(socketserver.StreamRequestHandler):
         self.connection.settimeout(5)
         reply = {"ok": False}
         label = "refused"
+        message = None
+        reason = "other"
         try:
             peer = self.server.identify(self.connection)
             raw = self.rfile.readline(16001)
             require(len(raw) <= 16000 and raw.endswith(b"\n"))
             message = json.loads(raw, object_pairs_hook=unique)
+            started_ns = time.monotonic_ns()
             response = self.server.broker.handle(peer, message)
             reply = {"ok": True, "value": response}
             label = "accepted"
-            diagnostics.observe(self.server.home, peer[0], message, response)
         except Refused as exc:
             label = "refused-" + str(exc.status)
+            if isinstance(exc, Rejected):
+                reason = exc.reason
+        except (ConnectionError, TimeoutError):
+            label = "unavailable"
+            reason = "backend"
+        except subprocess.SubprocessError:
+            label = "unavailable"
+            reason = "workspace"
         except Exception:
             label = "unavailable"
-        if self.server.observer:
-            self.server.observer(label)
         payload = encode(reply).encode()
         if len(payload) >= BUFFER:
             payload = b'{"ok":false}'
+            label = "unavailable"
+        if isinstance(message, dict):
+            if message.get("event") == "call" and (
+                label == "accepted"
+                or reason in ("backend", "rate_limit", "conflict")
+            ):
+                tracing.emit(
+                    self.server.home,
+                    peer[0],
+                    message.get("tool"),
+                    "ok" if label == "accepted" else "error",
+                    started_ns,
+                )
+            if label == "accepted":
+                diagnostics.observe(
+                    self.server.home, peer[0], message, response
+                )
+            else:
+                diagnostics.rejected(self.server.home, peer[0], message, reason)
+        if self.server.observer:
+            self.server.observer(label)
         self.wfile.write(payload + b"\n")
 
 
@@ -210,8 +241,52 @@ def yuu(home):
         serve_local(home, broker, identify)
 
 
+@contextlib.contextmanager
+def paired_ready(home, route):
+    """Announce attachment to the local updater, never grant authority.
+
+    Endpoint startup follows route attachment. The HTTP handler can still
+    refuse anonymous requests when no grants are live. Bind this signal
+    to one instance of the listening socket and withdraw it before close.
+    """
+    marker = home / "paired.ready"
+    published = None
+    try:
+        if route is not None and route.grants:
+            sock = (home / "project.sock").lstat()
+            require(stat.S_ISSOCK(sock.st_mode))
+            data = {
+                "pid": os.getpid(),
+                "device": sock.st_dev,
+                "inode": sock.st_ino,
+                "ctime_ns": sock.st_ctime_ns,
+            }
+            # A crash can leave a stale record. Replace only our format.
+            if os.path.lexists(marker):
+                require(marker.lstat().st_size <= 256)
+                previous = read(marker)
+                fields(previous, *data)
+                require(all(type(n) is int for n in previous.values()))
+            with tempfile.TemporaryDirectory(dir=home) as directory:
+                staged = Path(directory) / "ready"
+                create(staged, data)
+                written = staged.lstat()
+                staged.replace(marker)
+                published = written
+    except Exception:
+        # An optional diagnostic must never interrupt either broker.
+        print("Pairing signal unavailable", file=sys.stderr, flush=True)
+    try:
+        yield
+    finally:
+        if published is not None:
+            with contextlib.suppress(OSError):
+                if os.path.samestat(published, marker.lstat()):
+                    marker.unlink()
+
+
 def serve_local(home, broker, identify, route=None):
-    with endpoint(home, broker, identify):
+    with endpoint(home, broker, identify), paired_ready(home, route):
         print("Local project memory ready", file=sys.stderr, flush=True)
         while True:
             try:

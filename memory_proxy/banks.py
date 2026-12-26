@@ -112,23 +112,39 @@ def create(upstream, bank, *, before_put=None):
     return verify(upstream, bank)
 
 
-def scoped(upstream, approvals):
+class Pinned:
+    """Recheck pins and authority before handing data to the transport."""
+
+    def __init__(self, upstream, approvals, check):
+        self.upstream = upstream
+        self.approvals = approvals
+        self.check = check
+
+    def _probe(self, method, path, payload=None):
+        if self.check:
+            self.check()
+        return self.upstream(method, path, payload)
+
+    def __call__(self, method, path, payload=None, *, before_send=None):
+        require(path.startswith(ROOT + "/"))
+        bank, _, _ = path.removeprefix(ROOT + "/").partition("/")
+        require(bank in self.approvals)
+        # Administrative changes still require exclusive maintenance.
+        verify(self._probe, bank, created_at=self.approvals[bank])
+        if self.check:
+            self.check()
+        if before_send is not None:
+            before_send()
+        return self.upstream(method, path, payload)
+
+
+def scoped(upstream, approvals, *, check=None):
     """No implicit fallback if a pinned bank was removed or recreated."""
     require(isinstance(approvals, dict) and approvals)
     for bank, stamp in approvals.items():
         checked(bank, BANK)
         require(isinstance(stamp, str) and _stamp(stamp).tzinfo)
-
-    def guarded(method, path, payload=None):
-        require(path.startswith(ROOT + "/"))
-        bank, _, _ = path.removeprefix(ROOT + "/").partition("/")
-        require(bank in approvals)
-        # Check once per actual API request. Exclusive maintenance is
-        # necessary for administrative work spanning check and use.
-        verify(upstream, bank, created_at=approvals[bank])
-        return upstream(method, path, payload)
-
-    return guarded
+    return Pinned(upstream, approvals, check)
 
 
 def restored(upstream, approvals, ledger):

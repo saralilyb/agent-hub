@@ -11,12 +11,25 @@ def main():
     sys.path.insert(0, str(root))
     action, *args = sys.argv[1:]
     home = root.parents[1]
-    if action == "diagnostics" and not args:
+    if action == "diagnostics" and args in ([], ["--otlp"]):
         import json
 
-        from clients.native.diagnostics import summary
+        if args:
+            from clients.native.metrics import snapshot
 
-        print(json.dumps(summary(home), indent=2))
+            print(json.dumps(snapshot(home), separators=(",", ":")))
+        else:
+            from clients.native.diagnostics import summary
+
+            print(json.dumps(summary(home), indent=2))
+    elif action == "diagnostics" and len(args) == 2 and args[0] == "--trace":
+        import json
+
+        from clients.native.tracing import observe
+
+        if not (len(args[1]) <= 3 and args[1].isascii() and args[1].isdigit()):
+            sys.exit("Specify 1 to 300 whole seconds")
+        print(json.dumps(observe(home, int(args[1])), separators=(",", ":")))
     elif action == "yuu" and not args:
         from clients.native.service import yuu
 

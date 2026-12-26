@@ -16,6 +16,7 @@ from .protocol import (
     GUIDANCE,
     NAME,
     NOTICE,
+    OPENING,
     TriggerDenied,
     encode,
     event,
@@ -26,7 +27,8 @@ from .protocol import (
 
 UNAVAILABLE = (
     "Project memory unavailable for this call. Check the enrolled workspace "
-    "and hook status. Verify locally. Do not switch banks or retry a write "
+    "and hook status. After an update, start a fresh conversation. "
+    "Verify locally. Do not switch banks or retry a write "
     "with a new ID."
 )
 DENIAL = (
@@ -160,6 +162,14 @@ def hook(home, engine, background=False):
         )
 
 
+def _visible(home, engine):
+    try:
+        return bool(working_directory(home, engine))
+    except Exception:
+        # Discovery can precede registration. Never grant a call here.
+        return False
+
+
 def dispatch(home, engine, req):
     require(req.get("jsonrpc") == "2.0")
     if "id" not in req:
@@ -173,23 +183,20 @@ def dispatch(home, engine, req):
             "capabilities": {"tools": {}},
             "serverInfo": {"name": NAME, "version": "1.0.0"},
         }
+        if engine in ("codex", "claude") and _visible(home, engine):
+            output["instructions"] = OPENING
     elif method == "tools/list":
         available = []
-        try:
-            visible = working_directory(home, engine)
-        except Exception:
-            # A missing, inaccessible or stale workspace is not fatal
-            # to this optional transport.
-            visible = False
-        if visible:
-            available = [
-                tool
-                for tool in schemas()
-                if not (
-                    engine == "antigravity"
-                    and tool["name"] == "hindsight_retain"
-                )
-            ]
+        if _visible(home, engine):
+            for tool in schemas():
+                name = tool["name"]
+                if engine == "antigravity" and name == "hindsight_retain":
+                    continue
+                # Show only the read tool up front in Claude's tool search.
+                # No change to permissions or the required one-use ticket.
+                if engine == "claude" and name == "hindsight_recall":
+                    tool["_meta"] = {"anthropic/alwaysLoad": True}
+                available.append(tool)
         output = {"tools": available}
     elif method == "ping":
         output = {}
